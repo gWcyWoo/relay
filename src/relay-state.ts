@@ -51,6 +51,12 @@ export interface Connection {
   /** Whether this provider's send blocks until the counterpart answers (true when it cannot be pushed to). */
   waitsForReply: boolean;
   /**
+   * Whether delivery goes through the MCP transport the session registered on (claude pushes
+   * over it). When false (codex: the desktop app is driven directly), the session stays
+   * reachable after its client tears the transport down, which Codex desktop does now and then.
+   */
+  requiresTransport: boolean;
+  /**
    * Whether the session is still reading a send it started at `since`. Absent means always.
    * Providers whose sessions can end their turn while a send is still open (codex) report
    * false once that turn ended; the reply is then pushed via `deliver` instead.
@@ -112,6 +118,7 @@ export interface RelayState {
   bind(sessionId: string, counterpart: Binding): void;
   bindingsOf(sessionId: string): Binding[];
   connect(sessionId: string, connection: Connection): void;
+  /** The transport a session registered on closed; drops the connection only if delivery needs it. */
   disconnect(sessionId: string): void;
   /** Remove a local session; returns the remote bindings it had so their relays can be told. */
   unregister(sessionId: string): Binding[];
@@ -266,7 +273,7 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
     },
 
     disconnect(sessionId) {
-      connections.delete(sessionId);
+      if (connections.get(sessionId)?.requiresTransport) connections.delete(sessionId);
     },
 
     unregister(sessionId) {

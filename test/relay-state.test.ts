@@ -13,13 +13,14 @@ import {
 
 function pushConnection(provider = "claude") {
   const deliver = mock.fn(async (_message: string, _from: Sender, _delivery: Delivery) => {});
-  const connection: Connection = { provider, deliver, waitsForReply: false };
+  const connection: Connection = { provider, deliver, waitsForReply: false, requiresTransport: true };
   return { connection, deliver };
 }
 
 const waitOnly: Connection = {
   provider: "codex",
   waitsForReply: true,
+  requiresTransport: true,
   async deliver() {
     throw new Error("codex cannot receive pushes");
   },
@@ -160,6 +161,14 @@ describe("relay state: send", () => {
       relay.send({ message: "x", selfSessionId: "cx", target: "claude" }),
       /Target session has no live connection: cl/,
     );
+  });
+
+  it("disconnect keeps a connection that does not deliver over its transport", () => {
+    const desktopDriven = { ...pushConnection("codex").connection, requiresTransport: false };
+    relay.connect("cx", desktopDriven);
+    relay.disconnect("cx");
+    relay.disconnect("cl");
+    assert.deepEqual(relay.snapshot().connected, ["cx"]);
   });
 
   it("binding survives disconnect; reconnect restores delivery", async () => {
@@ -312,7 +321,7 @@ describe("relay state: counterpart that stopped reading its send", () => {
     ended = false;
     deliver = mock.fn(async (_message: string, _from: Sender, _delivery: Delivery) => {});
     relay.register({ sessionId: "cx", provider: "codex", role: "" });
-    relay.connect("cx", { provider: "codex", waitsForReply: true, deliver, attending: async () => !ended });
+    relay.connect("cx", { provider: "codex", waitsForReply: true, requiresTransport: false, deliver, attending: async () => !ended });
     relay.register({ sessionId: "cl", provider: "claude", role: "review" });
     relay.connect("cl", pushConnection().connection);
     relay.bind("cx", { sessionId: "cl", provider: "claude", role: "review", token: "t2@127.0.0.1:8765" });

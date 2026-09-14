@@ -6,7 +6,7 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { createConnection, macDesktop, type DesktopDriver } from "./connections.ts";
+import { createConnection, macDesktop, reinitsOnLateRegister, type DesktopDriver } from "./connections.ts";
 import { createRelayMcpServer } from "./mcp-server.ts";
 import {
   createPeering,
@@ -30,12 +30,10 @@ export interface BridgeHttpServerOptions {
   /** How long a session may have no open channel stream before it is treated as disconnected. */
   disconnectGraceMs?: number;
   /**
-   * A `register` arriving on a claude transport older than this is answered with 404 once,
-   * forcing Claude Code to re-initialize. Claude Code only evaluates its channel allowlist
-   * when a connection is (re)established, and the dev-channels dialog is confirmed after the
-   * initial connection, so without this the session never accepts channel pushes.
+   * A `register` arriving on a transport older than this, for a provider whose strategy
+   * declares `reinitOnLateRegister`, is answered with 404 once so the client re-initializes.
    */
-  claudeReinitAfterMs?: number;
+  reinitAfterMs?: number;
   /** Window after a transport's creation in which a fresh unregistered transport may adopt its registration. */
   adoptWindowMs?: number;
   /** Host actions for desktop-driven providers; injectable for tests. */
@@ -101,7 +99,7 @@ export async function startBridgeHttpServer(
 ): Promise<BridgeHttpServer> {
   const host = options.host ?? "127.0.0.1";
   const disconnectGraceMs = options.disconnectGraceMs ?? 3000;
-  const claudeReinitAfterMs = options.claudeReinitAfterMs ?? 10_000;
+  const reinitAfterMs = options.reinitAfterMs ?? 10_000;
   const adoptWindowMs = options.adoptWindowMs ?? 5000;
   const desktop = options.desktop ?? macDesktop;
   // Where tokens point. Given explicitly, or the listen address, or (listening on all
@@ -277,13 +275,13 @@ export async function startBridgeHttpServer(
       }
 
       if (
-        active.provider === "claude" &&
+        reinitsOnLateRegister(active.provider) &&
         request.method === "POST" &&
         isRegisterCall(request.body) &&
         !active.forcedReinit &&
-        Date.now() - active.createdAt > claudeReinitAfterMs
+        Date.now() - active.createdAt > reinitAfterMs
       ) {
-        // See BridgeHttpServerOptions.claudeReinitAfterMs. Claude Code retries the
+        // See BridgeHttpServerOptions.reinitAfterMs. Claude Code retries the
         // register on the new connection by itself; the retry lands on a fresh
         // transport and is accepted.
         active.forcedReinit = true;

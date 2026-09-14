@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { checkSetup, codexHistoryPath, codexStatePath, macDesktop, returnKeystrokeScript } from "../src/connections.ts";
+import { checkSetup, codexHistoryPath, codexQueuePath, codexStatePath, macDesktop, returnKeystrokeScript } from "../src/connections.ts";
 
 // Codex's thread_turns table, as written by Codex 0.153 (a row appears when a turn ends).
 const SCHEMA = `create table thread_turns (
@@ -115,4 +115,38 @@ test("codexTurnRunning tells whether the thread's last turn is still open, readi
   await assert.rejects(macDesktop.codexTurnRunning("thread-r"), /unable to open database/);
   const checks = await checkSetup("codex", macDesktop);
   assert.equal(checks.find((c) => c.name === "Codex thread state readable")?.ok, false);
+});
+
+test("codexAccepted sees a new turn, an injected user message, or a queued item created after the send", async () => {
+  const rollout = join(home, "rollout-thread-a.jsonl");
+  const state = new DatabaseSync(codexStatePath());
+  state.exec("create table threads (id text primary key, rollout_path text not null)");
+  state.prepare("insert into threads values (?, ?)").run("thread-a", rollout);
+  state.prepare("insert into threads values (?, ?)").run("thread-b", join(home, "rollout-thread-b.jsonl"));
+  state.close();
+  writeFileSync(join(home, "rollout-thread-b.jsonl"), "");
+  const queue = new DatabaseSync(codexQueuePath());
+  queue.exec("create table queued_items (id text primary key, thread_id text, payload_json text, queue_order integer, created_at_ms integer, updated_at_ms integer)");
+  queue.close();
+  const line = (ts: string, payload: object) => JSON.stringify({ timestamp: ts, type: "event_msg", payload }) + "\n";
+  const item = (ts: string) => JSON.stringify({ timestamp: ts, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[Relay] hi" }] } }) + "\n";
+  const since = new Date("2026-09-13T15:45:08.000Z");
+
+  writeFileSync(rollout, line("2026-09-13T15:33:30.000Z", { type: "task_complete" }));
+  assert.equal(await macDesktop.codexAccepted("thread-a", since, 200), false, "nothing after the send");
+
+  writeFileSync(rollout, line("2026-09-13T15:33:30.000Z", { type: "task_complete" }) + line("2026-09-13T15:45:13.000Z", { type: "task_started" }));
+  assert.equal(await macDesktop.codexAccepted("thread-a", since, 200), true, "a new turn started");
+
+  writeFileSync(rollout, line("2026-09-13T15:44:00.000Z", { type: "task_started" }) + item("2026-09-13T15:45:26.000Z"));
+  assert.equal(await macDesktop.codexAccepted("thread-a", since, 200), true, "steered into the running turn");
+
+  writeFileSync(rollout, line("2026-09-13T15:44:00.000Z", { type: "task_started" }));
+  const q = new DatabaseSync(codexQueuePath());
+  q.prepare("insert into queued_items values ('q1', 'thread-a', '{}', 0, ?, ?)").run(since.getTime() + 2000, since.getTime() + 2000);
+  q.close();
+  assert.equal(await macDesktop.codexAccepted("thread-a", since, 200), true, "queued behind the running turn");
+  assert.equal(await macDesktop.codexAccepted("thread-b", since, 200), false, "another thread's queue item does not count");
+  rmSync(codexQueuePath());
+  rmSync(codexStatePath());
 });

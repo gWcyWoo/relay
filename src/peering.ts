@@ -153,6 +153,7 @@ function remoteConnection(address: string, token: string, target: string, provid
   return {
     provider,
     waitsForReply: false,
+    requiresTransport: false,
     async deliver(message, from, { urgent }) {
       const request: PeerDeliverRequest = { token, target, from, message, urgent };
       await postPeer(address, "/peer/deliver", request);

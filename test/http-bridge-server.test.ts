@@ -25,6 +25,7 @@ const idleDesktop = {
   async codexFollowUpMode() { return "queue" as const; },
   async codexComposerEnterBehavior() { return "enter" as const; },
   async codexTurnRunning() { return false; },
+  async codexAccepted() { return true; },
 };
 
 type Keys = { command: boolean; shift: boolean };
@@ -311,7 +312,7 @@ test("admin endpoints expose and clear the relay state", async () => {
 });
 
 test("a late register on a claude transport is answered 404 once so Claude Code re-initializes", async () => {
-  const bridge = await startBridge({ claudeReinitAfterMs: 50 });
+  const bridge = await startBridge({ reinitAfterMs: 50 });
   const stale = await connect(bridge, "claude", "stale");
   let fresh: Client | undefined;
   try {
@@ -446,6 +447,23 @@ test("the submit keys follow Codex's Enter setting, whether a turn is running, i
   }
 });
 
+test("a submission the app did not take within the window fails visibly instead of reporting sent", async () => {
+  const desktop = { ...idleDesktop, async codexAccepted() { return false; } };
+  const bridge = await startBridge({ desktop });
+  const claude = await connect(bridge, "claude");
+  const codex = await connect(bridge, "codex");
+  try {
+    const cl = await register(claude, "cl-1", "architect");
+    await register(codex, "thread-42", "", cl.token);
+    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex" } });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /thread thread-42 did not accept the message within \d+ s .*locked/);
+  } finally {
+    await Promise.allSettled([claude.close(), codex.close()]);
+    await bridge.close();
+  }
+});
+
 test("when the desktop cannot submit, send fails visibly but says the message is in the composer", async () => {
   const desktop = {
     ...idleDesktop,
@@ -551,6 +569,37 @@ test("a codex send gives up waiting at the relay's limit, before the codex clien
     assert.equal(opens.length, 1);
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
+    await bridge.close();
+  }
+});
+
+test("a codex session stays reachable after its MCP client tears the session down; a claude session does not", async () => {
+  const opens: string[] = [];
+  const bridge = await startBridge({ disconnectGraceMs: 50, desktop: { ...idleDesktop, async open(url: string) { opens.push(url); } } });
+  const claude = await connect(bridge, "claude");
+  const codex = await connect(bridge, "codex");
+  const claude2 = await connect(bridge, "claude", "claude-2");
+  try {
+    const cl = await register(claude, "cl-1", "architect");
+    await register(codex, "thread-42", "executor", cl.token);
+    const cl2 = await register(claude2, "cl-2", "reviewer");
+    await register(codex, "thread-42", "executor", cl2.token);
+
+    // Codex desktop rebuilds its MCP clients now and then: DELETE, then a fresh session later.
+    await codex.close();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual((await stateOf(bridge)).connected.sort(), ["cl-1", "cl-2", "thread-42"]);
+
+    const result = await claude.callTool({ name: "send", arguments: { message: "still there?", selfSessionId: "cl-1", target: "codex" } });
+    assert.equal(result.isError, undefined);
+    assert.equal(opens.length, 1);
+
+    // Claude needs its transport for pushes, so closing it does mean disconnected.
+    await claude2.close();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual((await stateOf(bridge)).connected.sort(), ["cl-1", "thread-42"]);
+  } finally {
+    await Promise.allSettled([claude.close(), claude2.close()]);
     await bridge.close();
   }
 });
