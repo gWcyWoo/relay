@@ -62,6 +62,8 @@ export interface Connection {
    * false once that turn ended; the reply is then pushed via `deliver` instead.
    */
   attending?(since: Date): Promise<boolean>;
+  /** A shorter wait limit for this provider's blocking sends, when its MCP client abandons tool calls sooner. */
+  waitLimitMs?: number;
 }
 
 /** Returned to a blocked send whose session stopped reading before the reply came. */
@@ -175,7 +177,7 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
   }
 
   /** Open a wait for `sessionId`; it ends with the reply, a note, an error, or the wait limit. */
-  function startWaiting(sessionId: string): Promise<string> {
+  function startWaiting(sessionId: string, limitMs: number): Promise<string> {
     // A session that sends again is no longer reading its previous call (Codex has one
     // turn at a time and its client gives up on a call after 300 s), so the new send takes over.
     endWaiting(sessionId, SUPERSEDED_WAIT_NOTE);
@@ -183,8 +185,8 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
       const entry: Waiting = { since: new Date(), resolve, reject };
       waiting.set(sessionId, entry);
       const timer = setTimeout(() => {
-        if (waiting.get(sessionId) === entry) endWaiting(sessionId, waitLimitNote(waitLimitMs));
-      }, waitLimitMs);
+        if (waiting.get(sessionId) === entry) endWaiting(sessionId, waitLimitNote(limitMs));
+      }, limitMs);
       timer.unref();
       const settle = <T>(fn: (value: T) => void) => (value: T) => {
         clearTimeout(timer);
@@ -337,7 +339,7 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
 
       // Register our own wait before delivering, so a counterpart that answers
       // immediately finds us waiting instead of trying to push.
-      const reply: Promise<string> = own.waitsForReply && wait ? startWaiting(selfSessionId) : Promise.resolve("");
+      const reply: Promise<string> = own.waitsForReply && wait ? startWaiting(selfSessionId, Math.min(own.waitLimitMs ?? waitLimitMs, waitLimitMs)) : Promise.resolve("");
 
       try {
         await deliverTo(other, message, { sessionId: selfSessionId, provider: self.provider, role: self.role }, { urgent });

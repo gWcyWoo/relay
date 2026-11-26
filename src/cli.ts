@@ -1,5 +1,6 @@
-import { checkSetup, knownProviders, macDesktop, type SetupCheck } from "./connections.ts";
+import { checkSetup, knownProviders, macDesktop, startupSetupFailures, type SetupCheck } from "./connections.ts";
 import { startBridgeHttpServer } from "./http-bridge-server.ts";
+import { text } from "node:stream/consumers";
 
 function readOptionalOption(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -38,9 +39,8 @@ async function serve(args: string[]): Promise<void> {
     `${JSON.stringify({ url: bridge.url.toString(), advertise: `${bridge.advertise.host}:${bridge.advertise.port}` })}\n`,
   );
   // Real setup failures are reported at startup so nobody discovers them at delivery time.
-  for (const provider of knownProviders()) {
-    const failed = (await checkSetup(provider, macDesktop)).filter((c) => c.ok === false);
-    if (failed.length > 0) process.stderr.write(`setup: ${formatSetup(provider, failed)}\n`);
+  for (const { provider, failed } of await startupSetupFailures(macDesktop)) {
+    process.stderr.write(`setup: ${formatSetup(provider, failed)}\n`);
   }
 
   await new Promise<void>((resolve) => {
@@ -78,13 +78,40 @@ async function clear(args: string[]): Promise<void> {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
+/** agy's own behaviour when a hook gives no opinion; used when Relay cannot answer. */
+const HOOK_DEFAULTS: Record<string, object> = { PreToolUse: { decision: "allow" }, Stop: { decision: "stop" } };
+
+/** Forward one agy hook event (payload on stdin) to Relay and print Relay's answer for agy. */
+async function hook(args: string[]): Promise<void> {
+  const [provider, event] = args;
+  if (provider !== "antigravity" || !event || event.startsWith("--")) throw new Error(`Usage: relay hook antigravity <event>\n${USAGE}`);
+  const url = new URL("/hooks/antigravity", readOptionalOption(args, "--url") ?? "http://127.0.0.1:8765");
+  try {
+    const payload: unknown = JSON.parse(await text(process.stdin));
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event, payload, terminal: process.env.ITERM_SESSION_ID }),
+    });
+    if (!response.ok) throw new Error(`Relay answered ${response.status}: ${await response.text()}`);
+    process.stdout.write(`${JSON.stringify(await response.json())}\n`);
+  } catch (error) {
+    // A hook that fails would break agy; agy goes on as without the hook, and the warning says why.
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`relay hook antigravity ${event}: ${message} (${url.origin}); agy continues without Relay\n`);
+    process.stdout.write(`${JSON.stringify(HOOK_DEFAULTS[event] ?? {})}\n`);
+  }
+}
+
 const USAGE = `Usage:
   relay serve  [--host 0.0.0.0] [--port 8765] [--advertise <host[:port]>]
                                                   start the relay server; tokens carry the advertised
                                                   address (default: this machine's LAN address)
   relay doctor                                    check each provider's requirements on this machine
   relay status [--url http://127.0.0.1:8765]      show registrations, bindings, connections, waiting sends
-  relay clear  [--url http://127.0.0.1:8765]      remove all registrations and bindings`;
+  relay clear  [--url http://127.0.0.1:8765]      remove all registrations and bindings
+  relay hook antigravity <event> [--url http://127.0.0.1:8765]
+                                                  agy hook command: forward the event on stdin to Relay`;
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
@@ -97,6 +124,8 @@ async function main(): Promise<void> {
       return clear(args);
     case "doctor":
       return doctor();
+    case "hook":
+      return hook(args);
     default:
       throw new Error(`Unknown command: ${command ?? ""}\n${USAGE}`);
   }

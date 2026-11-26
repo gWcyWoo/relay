@@ -26,6 +26,10 @@ const idleDesktop = {
   async codexComposerEnterBehavior() { return "enter" as const; },
   async codexTurnRunning() { return false; },
   async codexAccepted() { return true; },
+  async itermWrite() {},
+  async canControlIterm() { return true; },
+  async antigravityHooksMissing() { return []; },
+  async antigravityUsesRelay() { return true; },
 };
 
 type Keys = { command: boolean; shift: boolean };

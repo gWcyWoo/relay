@@ -33,7 +33,7 @@ unregister(sessionId)
 
 ### 快速开始
 
-需要:macOS、Node.js 24+、Claude Code、带 Codex 的 ChatGPT 桌面应用。
+需要:macOS、Node.js 24+、Claude Code、带 Codex 的 ChatGPT 桌面应用;用 Antigravity CLI(`agy`)时还需要 iTerm2。
 
 ```bash
 git clone https://github.com/gWcyWoo/relay.git && cd relay
@@ -47,7 +47,10 @@ relay serve           # http://0.0.0.0:8765;token 带的是本机局域网地址
 ```bash
 claude mcp add --transport http --scope user relay http://127.0.0.1:8765/mcp/claude
 codex  mcp add relay --url http://127.0.0.1:8765/mcp/codex
+agy    mcp add relay http://127.0.0.1:8765/mcp/antigravity
 ```
+
+`agy` 还要装 Relay 的 hooks:`relay doctor` 会打印要写进 `~/.gemini/config/hooks.json` 的内容(PreToolUse、PostToolUse、PreInvocation、Stop 各运行一次 `relay hook antigravity <事件>`)。`agy` 要在 iTerm2 里运行。
 
 Claude 会话要从终端启动,才能收到推送:
 
@@ -67,6 +70,7 @@ token 指向另一台机器时,两台 Relay 之间通过 HTTP 绑定,并且先�
 
 - **Claude** 通过 Claude Code 的 channel 收推送,所以它的 `send` 立即返回。桌面应用里创建的会话收不到推送,请按上面的方式从终端启动。
 - **Codex** 无法被推送。它的 `send` 会阻塞到回复到达并把回复返回,4 分钟没回复就返回一句说明(Codex 客户端会在 5 分钟时放弃工具调用)。Codex 空闲、已放弃等待、或已结束调用 `send` 的那个回合时,消息通过 `codex://threads/<id>?prompt=` 深链接打开 Codex 桌面端并用按键提交。
+- **Antigravity(`agy`)** 也无法被推送,Relay 靠它的 hooks 跟踪会话:`register` 那次工具调用告诉 Relay 会话在哪个对话、哪个 iTerm2 标签页,之后每个事件告诉 Relay `agy` 是空闲、在调模型、还是在跑工具。它的 `send` 最多阻塞 150 秒(`agy` 在 3 分钟时放弃工具调用)。`agy` 空闲时,消息直接打进它的 iTerm2 标签页,作为新一轮;忙时消息留在 Relay,等回合结束再打进去;紧急消息在下一次模型调用前作为用户消息插入当前回合。`agy` 在跑工具时(可能开着权限对话框,回车就是批准)Relay 从不打字。不在 iTerm2 里的 `agy` 在下一次模型调用时收到消息。
 - **紧急消息。** 消息到达时 Codex 正在跑回合,默认排在后面。`urgent: true` 会插入当前回合:Relay 从 `~/.codex/config.toml` 读取应用的 follow-up 模式和 Enter 设置,从线程的 rollout 判断是否有回合在跑,然后按 Return、Cmd+Return 或 Cmd+Shift+Return 中能得到目标行为的那个组合。
 
 ### 命令
@@ -76,6 +80,7 @@ relay serve  [--host 0.0.0.0] [--port 8765] [--advertise <host[:port]>]
 relay doctor                       # 各 provider 在本机的依赖项
 relay status [--url …]             # 注册、绑定、连接、等待中的 send
 relay clear  [--url …]             # 清空全部;等待中的 send 收到错误
+relay hook antigravity <事件>      # agy 的 hook 命令;Relay 不可达时按 agy 默认行为放行,并在 stderr 警告
 ```
 
 `status` 和 `clear` 只在运行 Relay 的机器上可用。
@@ -84,6 +89,7 @@ relay clear  [--url …]             # 清空全部;等待中的 send 收到错�
 
 - 给 Codex 投递靠驱动桌面应用:需要 ChatGPT 应用、`codex://` 协议、以及给启动 Relay 的应用(通常是终端)开辅助功能权限。Codex CLI 会话只有阻塞在 `send` 里时才能收到消息。
 - Relay 读取 Codex 自己的文件来判断线程状态(`~/.codex/thread_history_1.sqlite`、`state_5.sqlite`、rollout 文件),按键规则取自桌面应用的包。Codex 升级可能改变其中任何一项;`relay doctor` 和 `register` 会报告失效的项,不猜。
+- `agy` 的投递基于 1.3.5 实测的 hooks 行为和 3 分钟工具超时;`agy` 升级可能改变它们。hooks 只装在工作区 `.agents/hooks.json` 里时,`relay doctor` 仍报缺失。空闲的 `agy` 若开在 iTerm2 之外,消息要等它下一次调模型才送达。
 - Claude Code 的 channel 在开发标志之后,可能变化。
 - 不持久化:Relay 重启后注册和绑定全部丢失,会话需要重新注册、重新交换 token。
 
@@ -132,7 +138,7 @@ unregister(sessionId)
 ### Quick start
 
 Requirements: macOS, Node.js 24+, Claude Code, the ChatGPT desktop app with
-Codex.
+Codex; iTerm2 for Antigravity CLI (`agy`).
 
 ```bash
 git clone https://github.com/gWcyWoo/relay.git && cd relay
@@ -146,7 +152,12 @@ Register the endpoints once per client:
 ```bash
 claude mcp add --transport http --scope user relay http://127.0.0.1:8765/mcp/claude
 codex  mcp add relay --url http://127.0.0.1:8765/mcp/codex
+agy    mcp add relay http://127.0.0.1:8765/mcp/antigravity
 ```
+
+`agy` also needs Relay's hooks: `relay doctor` prints what to put in
+`~/.gemini/config/hooks.json` (PreToolUse, PostToolUse, PreInvocation and Stop
+each run `relay hook antigravity <event>`). Run `agy` in iTerm2.
 
 Start the Claude session from a terminal so it can receive pushes:
 
@@ -189,6 +200,16 @@ with the target's token, and only with it.
   a tool call at 5). When Codex is idle, gave up waiting, or ended the turn
   that called `send`, the message is opened in the Codex desktop app through a
   `codex://threads/<id>?prompt=` link and submitted with a keystroke.
+- **Antigravity (`agy`)** cannot be pushed to either; Relay follows it through
+  its hooks. The `register` tool call tells Relay the session's conversation
+  and iTerm2 tab, and every event tells it whether `agy` is idle, calling the
+  model, or running a tool. Its `send` blocks for at most 150 seconds (`agy`
+  abandons a tool call at 3 minutes). An idle `agy` gets the message typed
+  into its iTerm2 tab as a new turn; a busy one gets it typed when the turn
+  ends; an urgent message goes into the running turn as a user message before
+  the next model call. Relay never types while `agy` runs a tool (a
+  permission dialog may be open, and Return approves it). An `agy` outside
+  iTerm2 gets the message at its next model call.
 - **Urgent messages.** A message that reaches a running Codex turn normally
   waits behind it. `urgent: true` steers the running turn instead: Relay reads
   the app's follow-up mode and Enter setting from `~/.codex/config.toml`,
@@ -203,6 +224,7 @@ relay serve  [--host 0.0.0.0] [--port 8765] [--advertise <host[:port]>]
 relay doctor                       # each provider's requirements on this machine
 relay status [--url …]             # registrations, bindings, connections, waiting sends
 relay clear  [--url …]             # drop everything; waiting sends get an error
+relay hook antigravity <event>     # agy's hook command; if Relay is down, agy's default and a warning
 ```
 
 `status` and `clear` answer only from the machine Relay runs on.
@@ -218,6 +240,10 @@ relay clear  [--url …]             # drop everything; waiting sends get an err
   the key handling was taken from the desktop app's bundle. A Codex update
   can change any of these; `relay doctor` and `register` report what no
   longer works instead of guessing.
+- `agy` delivery rests on hook behavior and the 3-minute tool timeout as
+  tested on 1.3.5; an `agy` update can change them. Hooks installed only in a
+  workspace `.agents/hooks.json` still show as missing in `relay doctor`. An
+  idle `agy` outside iTerm2 gets a message only at its next model call.
 - Claude Code's channel support is behind a development flag and may change.
 - No persistence: restarting Relay drops registrations and bindings; sessions
   register again and exchange tokens again.

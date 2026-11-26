@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { AntigravityDesktop, AntigravityTracker } from "./antigravity.ts";
 import type { Connection } from "./relay-state.ts";
 
 const run = promisify(execFile);
@@ -13,10 +14,12 @@ export interface ConnectionContext {
   server: McpServer;
   sessionId: string;
   desktop: DesktopDriver;
+  /** Follows agy conversations through their hooks; see antigravity.ts. */
+  antigravity: AntigravityTracker;
 }
 
 /** Host-side actions used by strategies that drive a desktop app. Injectable for tests. */
-export interface DesktopDriver {
+export interface DesktopDriver extends AntigravityDesktop {
   /** Hand a URL to the app registered for its scheme (`open <url>` on macOS). */
   open(url: string): Promise<void>;
   /** Submit the prefilled composer in the named app with Return plus the given modifiers. */
@@ -42,6 +45,12 @@ export interface DesktopDriver {
    * Codex's rollout and queue until `timeoutMs`.
    */
   codexAccepted(threadId: string, since: Date, timeoutMs: number): Promise<boolean>;
+  /** Whether this process may control iTerm2 through Apple Events (macOS Automation permission). */
+  canControlIterm(): Promise<boolean>;
+  /** The agy hook events that do not run `relay hook antigravity <event>` in agy's global hooks.json. */
+  antigravityHooksMissing(): Promise<string[]>;
+  /** Whether agy's global mcp_config.json lists a server at Relay's /mcp/antigravity endpoint. */
+  antigravityUsesRelay(): Promise<boolean>;
 }
 
 export interface SubmitKeys {
@@ -258,7 +267,96 @@ export const macDesktop: DesktopDriver = {
       await new Promise((resolve) => setTimeout(resolve, Math.min(500, deadline - Date.now())));
     }
   },
+  async itermWrite(sessionUuid, text) {
+    // `write text` types into the session as if typed and ends with Return; agy queues it
+    // behind a running turn. Arguments go through argv so the text needs no escaping.
+    await run("osascript", ["-e", ITERM_WRITE_SCRIPT, sessionUuid, text]);
+  },
+  async canControlIterm() {
+    try {
+      await run("osascript", ["-e", 'tell application "iTerm2" to get version']);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  async antigravityHooksMissing() {
+    let hooks: unknown;
+    try {
+      hooks = JSON.parse(await readFile(antigravityHooksPath(), "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [...ANTIGRAVITY_HOOK_EVENTS];
+      throw error;
+    }
+    const commands = new Map<string, string[]>();
+    for (const definition of Object.values(hooks as Record<string, Record<string, unknown>>)) {
+      if (definition?.enabled === false) continue;
+      for (const event of ANTIGRAVITY_HOOK_EVENTS) {
+        const handlers = (definition?.[event] ?? []) as Array<{ command?: string; hooks?: Array<{ command?: string }> }>;
+        // Tool events nest handlers under a matcher; the others list them directly.
+        const found = handlers.flatMap((h) => [h.command, ...(h.hooks ?? []).map((n) => n.command)]);
+        commands.set(event, [...(commands.get(event) ?? []), ...found.filter((c): c is string => typeof c === "string")]);
+      }
+    }
+    return ANTIGRAVITY_HOOK_EVENTS.filter(
+      (event) => !(commands.get(event) ?? []).some((c) => c.includes(`relay hook antigravity ${event}`)),
+    );
+  },
+  async antigravityUsesRelay() {
+    let text: string;
+    try {
+      text = await readFile(antigravityMcpConfigPath(), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+    // agy leaves an empty file when no server is configured.
+    if (text.trim() === "") return false;
+    const config = JSON.parse(text) as { mcpServers?: Record<string, { serverUrl?: unknown }> };
+    return Object.values(config.mcpServers ?? {}).some(
+      (server) => typeof server?.serverUrl === "string" && server.serverUrl.includes("/mcp/antigravity"),
+    );
+  },
 };
+
+const ITERM_WRITE_SCRIPT = `on run argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique ID of s is (item 1 of argv) then
+            tell s to write text (item 2 of argv)
+            return
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  error "No iTerm2 session " & (item 1 of argv)
+end run`;
+
+/** The hook events Relay needs from agy (see antigravity.ts). */
+export const ANTIGRAVITY_HOOK_EVENTS = ["PreToolUse", "PostToolUse", "PreInvocation", "Stop"] as const;
+
+/** hooks.json content that runs `relay hook antigravity <event>` for these events; tool events need a matcher. */
+export function antigravityHooksSnippet(events: readonly string[]): string {
+  const relay: Record<string, unknown[]> = {};
+  for (const event of events) {
+    const handler = { type: "command", command: `relay hook antigravity ${event}`, timeout: 10 };
+    relay[event] = event.endsWith("ToolUse") ? [{ matcher: "", hooks: [handler] }] : [handler];
+  }
+  return JSON.stringify({ relay }, null, 2);
+}
+
+/** agy's global hooks file; agy also reads a workspace .agents/hooks.json. */
+export function antigravityHooksPath(): string {
+  return join(homedir(), ".gemini", "config", "hooks.json");
+}
+
+/** agy's global MCP server list, written by `agy mcp add`. */
+export function antigravityMcpConfigPath(): string {
+  return join(homedir(), ".gemini", "config", "mcp_config.json");
+}
 
 async function rolloutPathOf(threadId: string): Promise<string> {
   const { DatabaseSync } = await loadSqlite();
@@ -277,7 +375,7 @@ async function rolloutPathOf(threadId: string): Promise<string> {
 /** Something a provider needs before Relay can reach its sessions. */
 export interface Requirement {
   name: string;
-  /** What the user must do when the check fails or cannot be run here. */
+  /** What the user must do when the check fails or cannot be run here; read after check, so it may name what check found. */
   fix: string;
   /** true = satisfied, false = not satisfied, null = cannot be checked from the server. */
   check(): Promise<boolean | null>;
@@ -292,6 +390,8 @@ export interface SetupCheck {
 interface ProviderStrategy {
   connect(context: ConnectionContext): Connection;
   requirements(desktop: DesktopDriver): Requirement[];
+  /** Whether this machine is set up to use the provider with Relay; startup checks skip it when not. Absent = always. */
+  inUse?(desktop: DesktopDriver): Promise<boolean>;
   /**
    * The client only enables pushes when it (re)connects, and it confirms the permission after
    * connecting; a register on an old connection is answered with "session unknown" once so
@@ -429,8 +529,43 @@ const waitOnly = (provider: string): ProviderStrategy => ({
   requirements: () => [],
 });
 
+/**
+ * Antigravity CLI (`agy`): delivered through its hooks and its iTerm2 tab; see antigravity.ts.
+ * A request from agy blocks in send for the reply, like Codex.
+ */
+const antigravity: ProviderStrategy = {
+  connect: ({ sessionId, antigravity }) => antigravity.connect(sessionId),
+  // agy is optional: only check its setup once its MCP config points at Relay.
+  inUse: (desktop) => desktop.antigravityUsesRelay(),
+  requirements: (desktop) => {
+    let missing: string[] = [...ANTIGRAVITY_HOOK_EVENTS];
+    return [
+      {
+        name: "iTerm2 installed",
+        fix: "Install iTerm2 and run agy in it; Relay types messages into the iTerm2 tab of an idle agy session.",
+        check: () => desktop.appInstalled("iTerm"),
+      },
+      {
+        name: "iTerm2 controllable by Relay (Automation permission)",
+        fix: "Run `osascript -e 'tell application \"iTerm2\" to get version'` from the app you start Relay from and allow the Automation prompt (System Settings > Privacy & Security > Automation).",
+        check: () => desktop.canControlIterm(),
+      },
+      {
+        name: "Relay hooks installed for agy",
+        get fix() {
+          return `Add the missing events (${missing.join(", ")}) to ${antigravityHooksPath()}; without them Relay cannot tell when agy is idle or which conversation registered:\n${antigravityHooksSnippet(missing)}`;
+        },
+        check: async () => {
+          missing = await desktop.antigravityHooksMissing();
+          return missing.length === 0;
+        },
+      },
+    ];
+  },
+};
+
 /** Delivery strategy per provider. Add a provider here to teach Relay how to reach its sessions. */
-const strategies: Record<string, ProviderStrategy> = { claude, codex };
+const strategies: Record<string, ProviderStrategy> = { claude, codex, antigravity };
 
 /** Whether a late register on an existing connection must force the client to reconnect (see ProviderStrategy). */
 export function reinitsOnLateRegister(provider: string): boolean {
@@ -445,10 +580,27 @@ export function createConnection(provider: string, context: ConnectionContext): 
   return (strategies[provider] ?? waitOnly(provider)).connect(context);
 }
 
+/** The failed setup checks of each provider in use on this machine, as reported when Relay starts. */
+export async function startupSetupFailures(
+  desktop: DesktopDriver,
+): Promise<Array<{ provider: string; failed: SetupCheck[] }>> {
+  const result: Array<{ provider: string; failed: SetupCheck[] }> = [];
+  for (const provider of knownProviders()) {
+    const inUse = strategies[provider]?.inUse;
+    if (inUse !== undefined && !(await inUse(desktop))) continue;
+    const failed = (await checkSetup(provider, desktop)).filter((c) => c.ok === false);
+    if (failed.length > 0) result.push({ provider, failed });
+  }
+  return result;
+}
+
 /** Run a provider's setup checks; the result is meant to be shown to the user. */
 export async function checkSetup(provider: string, desktop: DesktopDriver): Promise<SetupCheck[]> {
   const requirements = (strategies[provider] ?? waitOnly(provider)).requirements(desktop);
   return Promise.all(
-    requirements.map(async ({ name, fix, check }) => ({ name, ok: await check(), fix })),
+    requirements.map(async (requirement) => {
+      const ok = await requirement.check();
+      return { name: requirement.name, ok, fix: requirement.fix };
+    }),
   );
 }

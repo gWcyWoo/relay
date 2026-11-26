@@ -6,6 +6,7 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { createAntigravityTracker } from "./antigravity.ts";
 import { createConnection, macDesktop, reinitsOnLateRegister, type DesktopDriver } from "./connections.ts";
 import { createRelayMcpServer } from "./mcp-server.ts";
 import {
@@ -40,6 +41,8 @@ export interface BridgeHttpServerOptions {
   desktop?: DesktopDriver;
   /** How long a blocking send waits for its reply; see DEFAULT_WAIT_LIMIT_MS. */
   waitLimitMs?: number;
+  /** How long agy may take to start a turn for text Relay typed; see DEFAULT_ACCEPT_WINDOW_MS. */
+  acceptWindowMs?: number;
 }
 
 interface ActiveTransport {
@@ -124,6 +127,7 @@ export async function startBridgeHttpServer(
     mintToken: () => formatToken(randomBytes(6).toString("base64url"), advertise),
     waitLimitMs: options.waitLimitMs,
   });
+  const antigravity = createAntigravityTracker({ desktop, acceptWindowMs: options.acceptWindowMs });
   const peering = createPeering({ relay, self: () => advertise, ownHosts: () => ownHosts(advertise.host) });
   const startedAt = new Date();
   let url: URL | undefined;
@@ -183,6 +187,24 @@ export async function startBridgeHttpServer(
     response.status(status).json(body);
   });
 
+  // `relay hook antigravity <event>` posts agy's hook events here; agy reads the answer as the hook's output.
+  app.use("/hooks", (request, response, next) => {
+    if (LOOPBACK.has(request.socket.remoteAddress ?? "")) return next();
+    response.status(403).json({ error: "Hook endpoints are only available from this machine" });
+  });
+  app.post("/hooks/antigravity", async (request, response) => {
+    const { event, payload, terminal } = (request.body ?? {}) as { event?: unknown; payload?: unknown; terminal?: unknown };
+    if (typeof event !== "string" || typeof payload !== "object" || payload === null) {
+      response.status(400).json({ error: "Expected { event, payload, terminal? }" });
+      return;
+    }
+    try {
+      response.json(await antigravity.handleHook(event, payload as Record<string, unknown>, typeof terminal === "string" ? terminal : undefined));
+    } catch (error) {
+      response.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
   app.all("/mcp/:provider", async (request, response) => {
     try {
       const provider = request.params.provider;
@@ -224,6 +246,7 @@ export async function startBridgeHttpServer(
           relay,
           peering,
           desktop,
+          antigravity,
           onRegister: (id) => {
             created.sessionId = id;
           },
@@ -256,6 +279,7 @@ export async function startBridgeHttpServer(
                 server: heirs[0].server,
                 sessionId: created.sessionId,
                 desktop,
+                antigravity,
               }),
             );
           } else {
