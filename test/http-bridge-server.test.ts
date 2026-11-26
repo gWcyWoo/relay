@@ -630,7 +630,7 @@ test("a submission the app did not take within the window fails visibly instead 
   const codex = await connect(bridge, "codex");
   try {
     const cl = await register(claude, "cl-1", "architect");
-    await register(codex, "thread-42", "", cl.token);
+    await register(codex, "thread-42", "executor", cl.token);
     const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex" } });
     assert.equal(result.isError, true);
     assert.match(textOf(result), /thread thread-42 did not accept the message within \d+ s .*locked/);
