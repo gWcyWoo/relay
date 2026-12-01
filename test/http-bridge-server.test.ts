@@ -30,6 +30,7 @@ const idleDesktop = {
   async canControlIterm() { return true; },
   async antigravityHooksMissing() { return []; },
   async antigravityUsesRelay() { return true; },
+  async antigravitySidecarEnabled() { return true; },
 };
 
 type Keys = { command: boolean; shift: boolean };

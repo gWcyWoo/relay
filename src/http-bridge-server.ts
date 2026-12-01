@@ -188,9 +188,33 @@ export async function startBridgeHttpServer(
   });
 
   // `relay hook antigravity <event>` posts agy's hook events here; agy reads the answer as the hook's output.
-  app.use("/hooks", (request, response, next) => {
+  app.use(["/hooks", "/sidecar"], (request, response, next) => {
     if (LOOPBACK.has(request.socket.remoteAddress ?? "")) return next();
-    response.status(403).json({ error: "Hook endpoints are only available from this machine" });
+    response.status(403).json({ error: "Hook and sidecar endpoints are only available from this machine" });
+  });
+  // `relay sidecar antigravity` runs inside the Antigravity App: it long-polls for messages to App
+  // conversations, hands each to `agentapi send-message`, and posts the result back.
+  app.get("/sidecar/antigravity/next", async (request, response) => {
+    const wait = Math.min(Number(request.query.wait ?? 25_000) || 0, 60_000);
+    const gone = new AbortController();
+    response.on("close", () => gone.abort());
+    const job = await antigravity.nextSidecarJob(wait, gone.signal);
+    if (gone.signal.aborted) {
+      // The sidecar left before it read the message: the send that waits for it fails visibly.
+      if (job) antigravity.sidecarResult(job.id, "the sidecar disconnected before it took the message");
+      return;
+    }
+    if (job) response.json(job);
+    else response.status(204).end();
+  });
+  app.post("/sidecar/antigravity/result", (request, response) => {
+    const { id, error } = (request.body ?? {}) as { id?: unknown; error?: unknown };
+    if (typeof id !== "string" || (error !== undefined && typeof error !== "string")) {
+      response.status(400).json({ error: "Expected { id, error? }" });
+      return;
+    }
+    if (antigravity.sidecarResult(id, error)) response.json({ ok: true });
+    else response.status(404).json({ error: `No open sidecar job ${id}` });
   });
   app.post("/hooks/antigravity", async (request, response) => {
     const { event, payload, terminal } = (request.body ?? {}) as { event?: unknown; payload?: unknown; terminal?: unknown };

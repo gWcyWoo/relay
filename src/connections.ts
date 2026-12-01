@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AntigravityDesktop, AntigravityTracker } from "./antigravity.ts";
@@ -51,6 +52,8 @@ export interface DesktopDriver extends AntigravityDesktop {
   antigravityHooksMissing(): Promise<string[]>;
   /** Whether agy's global mcp_config.json lists a server at Relay's /mcp/antigravity endpoint. */
   antigravityUsesRelay(): Promise<boolean>;
+  /** Whether the Antigravity App runs Relay's sidecar: its sidecar.json exists and config.json enables it. */
+  antigravitySidecarEnabled(): Promise<boolean>;
 }
 
 export interface SubmitKeys {
@@ -317,7 +320,23 @@ export const macDesktop: DesktopDriver = {
       (server) => typeof server?.serverUrl === "string" && server.serverUrl.includes("/mcp/antigravity"),
     );
   },
+  async antigravitySidecarEnabled() {
+    const sidecar = (await readJson(antigravitySidecarPath())) as { args?: unknown } | undefined;
+    const config = (await readJson(antigravityConfigPath())) as { sidecars?: Record<string, { enabled?: unknown }> } | undefined;
+    const args = Array.isArray(sidecar?.args) ? sidecar.args : [];
+    return args.includes("sidecar") && args.includes("antigravity") && config?.sidecars?.[ANTIGRAVITY_SIDECAR_ID]?.enabled === true;
+  },
 };
+
+/** Parsed JSON file, or undefined when it does not exist. */
+async function readJson(path: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 const ITERM_WRITE_SCRIPT = `on run argv
   tell application "iTerm2"
@@ -356,6 +375,34 @@ export function antigravityHooksPath(): string {
 /** agy's global MCP server list, written by `agy mcp add`. */
 export function antigravityMcpConfigPath(): string {
   return join(homedir(), ".gemini", "config", "mcp_config.json");
+}
+
+/** The directory name of Relay's sidecar in the Antigravity App; it is also the sidecar's ID. */
+export const ANTIGRAVITY_SIDECAR_ID = "relay";
+
+export function antigravitySidecarPath(): string {
+  return join(homedir(), ".gemini", "config", "sidecars", ANTIGRAVITY_SIDECAR_ID, "sidecar.json");
+}
+
+/** The App's settings; sidecars run only when enabled here. */
+export function antigravityConfigPath(): string {
+  return join(homedir(), ".gemini", "config", "config.json");
+}
+
+/** sidecar.json for Relay's sidecar; absolute paths, because the App does not load the shell profile that puts node on PATH. */
+export function antigravitySidecarSnippet(): string {
+  const relayBin = fileURLToPath(new URL("../bin/relay.js", import.meta.url));
+  return JSON.stringify(
+    {
+      display_name: "Relay",
+      description: "Delivers Relay messages to App conversations with agentapi send-message.",
+      command: process.execPath,
+      args: [relayBin, "sidecar", "antigravity"],
+      restart_policy: "always",
+    },
+    null,
+    2,
+  );
 }
 
 async function rolloutPathOf(threadId: string): Promise<string> {
@@ -541,6 +588,13 @@ const antigravity: ProviderStrategy = {
     let missing: string[] = [...ANTIGRAVITY_HOOK_EVENTS];
     return [
       {
+        name: "Relay sidecar enabled in the Antigravity App",
+        fix:
+          `Only needed for conversations in the Antigravity App. Write ${antigravitySidecarPath()}:\n${antigravitySidecarSnippet()}\n` +
+          `and add "sidecars": { "${ANTIGRAVITY_SIDECAR_ID}": { "enabled": true } } to ${antigravityConfigPath()}. The App starts the sidecar within seconds; it needs Relay on http://127.0.0.1:8765.`,
+        check: async () => ((await desktop.appInstalled("Antigravity")) ? desktop.antigravitySidecarEnabled() : null),
+      },
+      {
         name: "iTerm2 installed",
         fix: "Install iTerm2 and run agy in it; Relay types messages into the iTerm2 tab of an idle agy session.",
         check: () => desktop.appInstalled("iTerm"),
@@ -551,9 +605,9 @@ const antigravity: ProviderStrategy = {
         check: () => desktop.canControlIterm(),
       },
       {
-        name: "Relay hooks installed for agy",
+        name: "Relay hooks installed for Antigravity (agy and the App)",
         get fix() {
-          return `Add the missing events (${missing.join(", ")}) to ${antigravityHooksPath()}; without them Relay cannot tell when agy is idle or which conversation registered:\n${antigravityHooksSnippet(missing)}`;
+          return `Add the missing events (${missing.join(", ")}) to ${antigravityHooksPath()}; without them Relay cannot tell when a conversation is idle or which conversation registered:\n${antigravityHooksSnippet(missing)}`;
         },
         check: async () => {
           missing = await desktop.antigravityHooksMissing();

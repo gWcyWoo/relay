@@ -1,6 +1,8 @@
 import { checkSetup, knownProviders, macDesktop, startupSetupFailures, type SetupCheck } from "./connections.ts";
 import { startBridgeHttpServer } from "./http-bridge-server.ts";
+import { execFile } from "node:child_process";
 import { text } from "node:stream/consumers";
+import { promisify } from "node:util";
 
 function readOptionalOption(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -103,6 +105,61 @@ async function hook(args: string[]): Promise<void> {
   }
 }
 
+/** Run inside the Antigravity App as a sidecar: hand each message for an App conversation to agentapi. */
+async function sidecar(args: string[]): Promise<void> {
+  if (args[0] !== "antigravity") throw new Error(`Usage: relay sidecar antigravity\n${USAGE}`);
+  const base = readOptionalOption(args, "--url") ?? "http://127.0.0.1:8765";
+  const next = new URL("/sidecar/antigravity/next?wait=25000", base);
+  const result = new URL("/sidecar/antigravity/result", base);
+  const run = promisify(execFile);
+  process.stderr.write(`relay sidecar antigravity: polling ${next.origin}\n`);
+  for (;;) {
+    let job: { id: string; conversationId: string; text: string } | undefined;
+    try {
+      const response = await fetch(next);
+      if (response.status === 204) continue;
+      if (!response.ok) throw new Error(`Relay answered ${response.status}: ${await response.text()}`);
+      job = (await response.json()) as { id: string; conversationId: string; text: string };
+    } catch (error) {
+      // Relay may be restarting; the App keeps this process running, so try again soon.
+      process.stderr.write(`relay sidecar antigravity: ${error instanceof Error ? error.message : String(error)}\n`);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      continue;
+    }
+    // agentapi prints {"response": ...} when it took the message and {"error": "..."} when not.
+    const failureOf = (stdout: string): string | undefined => {
+      try {
+        const answer = JSON.parse(stdout) as { error?: unknown; response?: unknown };
+        if (answer.error !== undefined) return String(answer.error);
+        return answer.response === undefined ? `unexpected output: ${stdout.trim()}` : undefined;
+      } catch {
+        return `unexpected output: ${stdout.trim()}`;
+      }
+    };
+    let failure: string | undefined;
+    try {
+      // `--` keeps a message that starts with a dash from being read as an option.
+      const { stdout } = await run("agentapi", ["send-message", "--", job.conversationId, job.text], { timeout: 10_000 });
+      failure = failureOf(stdout);
+    } catch (error) {
+      const e = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; killed?: boolean };
+      if (e.code === "ENOENT") failure = "agentapi not found on PATH; run this command as the App's sidecar";
+      else if (e.killed) failure = "agentapi did not finish within 10 s";
+      else failure = (e.stdout?.trim() ? failureOf(e.stdout) : undefined) ?? (e.stderr?.trim() || `agentapi exited with code ${String(e.code)}`);
+    }
+    try {
+      const response = await fetch(result, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: job.id, ...(failure === undefined ? {} : { error: failure }) }),
+      });
+      if (!response.ok) throw new Error(`Relay answered ${response.status}: ${await response.text()}`);
+    } catch (error) {
+      process.stderr.write(`relay sidecar antigravity: could not report job ${job.id}: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
+}
+
 const USAGE = `Usage:
   relay serve  [--host 0.0.0.0] [--port 8765] [--advertise <host[:port]>]
                                                   start the relay server; tokens carry the advertised
@@ -111,7 +168,9 @@ const USAGE = `Usage:
   relay status [--url http://127.0.0.1:8765]      show registrations, bindings, connections, waiting sends
   relay clear  [--url http://127.0.0.1:8765]      remove all registrations and bindings
   relay hook antigravity <event> [--url http://127.0.0.1:8765]
-                                                  agy hook command: forward the event on stdin to Relay`;
+                                                  Antigravity hook command: forward the event on stdin to Relay
+  relay sidecar antigravity [--url http://127.0.0.1:8765]
+                                                  Antigravity App sidecar: deliver Relay messages with agentapi`;
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
@@ -126,6 +185,8 @@ async function main(): Promise<void> {
       return doctor();
     case "hook":
       return hook(args);
+    case "sidecar":
+      return sidecar(args);
     default:
       throw new Error(`Unknown command: ${command ?? ""}\n${USAGE}`);
   }

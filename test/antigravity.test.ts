@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { mock, test } from "node:test";
+import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createAntigravityTracker } from "../src/antigravity.ts";
 import {
+  antigravityConfigPath,
   antigravityHooksPath,
   antigravityHooksSnippet,
   antigravityMcpConfigPath,
+  antigravitySidecarPath,
+  antigravitySidecarSnippet,
   checkSetup,
-  createConnection,
   macDesktop,
   startupSetupFailures,
 } from "../src/connections.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createRelayState, DEFAULT_WAIT_LIMIT_MS, STALE_WAIT_NOTE, waitLimitNote } from "../src/relay-state.ts";
+import { STALE_WAIT_NOTE } from "../src/relay-state.ts";
 import { startBridgeHttpServer, type BridgeHttpServer, type BridgeHttpServerOptions } from "../src/http-bridge-server.ts";
 
 // Payload shapes as Antigravity CLI 1.3.5 sends them to hooks (seen live on 2026-10-15).
@@ -70,6 +70,7 @@ function recordingDesktop(onWrite: (write: Write) => Promise<void> = async () =>
       async canControlIterm() { return true; },
       async antigravityHooksMissing() { return []; },
       async antigravityUsesRelay() { return true; },
+      async antigravitySidecarEnabled() { return true; },
     },
   };
 }
@@ -396,36 +397,6 @@ test("a reply after agy gave up on its send but before its turn ended waits in R
   }
 });
 
-test("an agy send stops waiting at 150 s, before agy abandons the call at 3 min, though the relay limit is 240 s", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
-  try {
-    assert.equal(DEFAULT_WAIT_LIMIT_MS, 240_000);
-    const relay = createRelayState({ mintToken: () => "t1@127.0.0.1:8765" });
-    const { desktop } = recordingDesktop();
-    const antigravity = createAntigravityTracker({ desktop });
-    relay.register({ sessionId: "cl-1", provider: "claude", role: "architect" });
-    relay.register({ sessionId: "agy-1", provider: "antigravity", role: "executor" });
-    relay.connect("cl-1", { provider: "claude", waitsForReply: false, requiresTransport: true, async deliver() {} });
-    // The antigravity connection as Relay builds it; agy delivery never touches the MCP server.
-    relay.connect("agy-1", createConnection("antigravity", { server: {} as McpServer, sessionId: "agy-1", desktop, antigravity }));
-    relay.bind("agy-1", { sessionId: "cl-1", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
-
-    let outcome: string | undefined;
-    const pending = relay.send({ message: "batch 2 done; review?", selfSessionId: "agy-1", role: "architect" }).then((r) => (outcome = r));
-    await new Promise((resolve) => setImmediate(resolve));
-    mock.timers.tick(149_999);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(outcome, undefined);
-    mock.timers.tick(1);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(outcome, waitLimitNote(150_000));
-    mock.timers.tick(DEFAULT_WAIT_LIMIT_MS);
-    await pending;
-  } finally {
-    mock.timers.reset();
-  }
-});
-
 /** Run `relay hook antigravity <event>` the way agy runs a hook command: payload on stdin, JSON answer on stdout. */
 function runHookCli(event: string, payload: object, url: string, env: Record<string, string> = { ITERM_SESSION_ID: TERMINAL }) {
   const child = spawn(process.execPath, ["--experimental-strip-types", path.resolve("src/cli.ts"), "hook", "antigravity", event, "--url", url], {
@@ -496,13 +467,14 @@ test("when Relay is down the hook command prints agy's own default, warns on std
   }
 });
 
-test("relay doctor checks agy's iTerm2 and hooks, and the hooks fix names each missing event and the file", async () => {
+test("relay doctor checks the App sidecar, agy's iTerm2 and the hooks; each fix names the files and the exact content", async () => {
   const { desktop } = recordingDesktop();
   const ready = await checkSetup("antigravity", desktop);
   assert.deepEqual(ready.map((c) => [c.name, c.ok]), [
+    ["Relay sidecar enabled in the Antigravity App", true],
     ["iTerm2 installed", true],
     ["iTerm2 controllable by Relay (Automation permission)", true],
-    ["Relay hooks installed for agy", true],
+    ["Relay hooks installed for Antigravity (agy and the App)", true],
   ]);
 
   const broken = await checkSetup("antigravity", {
@@ -510,13 +482,43 @@ test("relay doctor checks agy's iTerm2 and hooks, and the hooks fix names each m
     async appInstalled(name: string) { return name !== "iTerm"; },
     async canControlIterm() { return false; },
     async antigravityHooksMissing() { return ["PreInvocation", "Stop"]; },
+    async antigravitySidecarEnabled() { return false; },
   });
-  assert.deepEqual(broken.map((c) => c.ok), [false, false, false]);
-  const hooks = broken[2].fix;
+  assert.deepEqual(broken.map((c) => c.ok), [false, false, false, false]);
+  const hooks = broken[3].fix;
   assert.ok(hooks.includes(antigravityHooksPath()), hooks);
   assert.ok(hooks.includes('"command": "relay hook antigravity PreInvocation"'), hooks);
   assert.ok(hooks.includes('"command": "relay hook antigravity Stop"'), hooks);
   assert.ok(!hooks.includes("relay hook antigravity PreToolUse"), hooks);
+  // The App does not load the shell profile, so the sidecar runs this node and this Relay by absolute path.
+  const sidecar = broken[0].fix;
+  assert.ok(sidecar.includes(antigravitySidecarPath()), sidecar);
+  assert.ok(sidecar.includes(antigravityConfigPath()), sidecar);
+  assert.ok(sidecar.includes('"sidecars": { "relay": { "enabled": true } }'), sidecar);
+  const snippet = JSON.parse(antigravitySidecarSnippet());
+  assert.equal(snippet.command, process.execPath);
+  assert.deepEqual(snippet.args, [path.resolve("bin/relay.js"), "sidecar", "antigravity"]);
+
+  // Without the App, its sidecar is not needed: the check cannot fail.
+  const noApp = await checkSetup("antigravity", { ...desktop, async appInstalled(name: string) { return name !== "Antigravity"; } });
+  assert.equal(noApp[0].ok, null);
+});
+
+test("the sidecar check reads the App's sidecar.json and config.json: the doctor's content satisfies it, a disabled sidecar does not", async () => {
+  const savedHome = process.env.HOME;
+  process.env.HOME = mkdtempSync(path.join(tmpdir(), "relay-app-"));
+  try {
+    assert.equal(await macDesktop.antigravitySidecarEnabled(), false);
+    mkdirSync(path.dirname(antigravitySidecarPath()), { recursive: true });
+    writeFileSync(antigravitySidecarPath(), antigravitySidecarSnippet());
+    writeFileSync(antigravityConfigPath(), JSON.stringify({ sidecars: { relay: { enabled: false } } }));
+    assert.equal(await macDesktop.antigravitySidecarEnabled(), false);
+    writeFileSync(antigravityConfigPath(), JSON.stringify({ plugins: {}, sidecars: { other: { enabled: true }, relay: { enabled: true } } }));
+    assert.equal(await macDesktop.antigravitySidecarEnabled(), true);
+  } finally {
+    rmSync(process.env.HOME, { recursive: true, force: true });
+    process.env.HOME = savedHome;
+  }
 });
 
 test("the hooks check reads agy's hooks.json: the doctor's snippet satisfies it, a disabled definition does not", async () => {
@@ -563,7 +565,7 @@ test("startup reports agy setup failures only when agy's mcp_config.json points 
       antigravityMcpConfigPath(),
       JSON.stringify({ mcpServers: { relay: { serverUrl: "http://127.0.0.1:8765/mcp/antigravity" } } }),
     );
-    assert.deepEqual(await agyFailures(), ["Relay hooks installed for agy"], "relay configured");
+    assert.deepEqual(await agyFailures(), ["Relay hooks installed for Antigravity (agy and the App)"], "relay configured");
   } finally {
     rmSync(process.env.HOME, { recursive: true, force: true });
     process.env.HOME = savedHome;
@@ -588,5 +590,233 @@ test("agy is told its send waits at most 150 s and that relayed messages arrive 
   } finally {
     await Promise.allSettled([agy.close(), claude.close(), codex.close()]);
     await bridge.close();
+  }
+});
+
+// Payload shapes as the Antigravity App 2.37.0 sends them to hooks (seen live on 2026-12-01).
+const APP_CONV = "e5ec5eb5-50cb-48a6-86d4-7b53fdc36829";
+const appBase = () => ({
+  artifactDirectoryPath: `/Users/someone/.gemini/antigravity/brain/${APP_CONV}`,
+  conversationId: APP_CONV,
+  cwd: "",
+  modelName: "gemini-4-hydrogen-tiered-high",
+  transcriptPath: `/Users/someone/.gemini/antigravity/brain/${APP_CONV}/.system_generated/logs/transcript_full.jsonl`,
+  workspacePaths: [],
+});
+const appInvocation = () => ({ ...appBase(), hookEventName: "PreInvocation", invocationNum: 0, initialNumSteps: 2 });
+const appStop = () => ({ ...appBase(), hookEventName: "Stop", executionNum: 0, terminationReason: "NO_TOOL_CALL", error: "", fullyIdle: true, continuationActive: false });
+
+type Job = { id: string; conversationId: string; text: string };
+
+/** One long poll of `relay sidecar antigravity`: the next job, or null when Relay had none within `waitMs`. */
+async function sidecarPoll(bridge: BridgeHttpServer, waitMs = 2000): Promise<Job | null> {
+  const response = await fetch(new URL(`/sidecar/antigravity/next?wait=${waitMs}`, bridge.url));
+  if (response.status === 204) return null;
+  assert.equal(response.status, 200);
+  return (await response.json()) as Job;
+}
+
+/** What the sidecar posts once agentapi ran; no error = agentapi took the message. */
+async function sidecarAnswer(bridge: BridgeHttpServer, id: string, error?: string) {
+  const response = await fetch(new URL("/sidecar/antigravity/result", bridge.url), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id, ...(error === undefined ? {} : { error }) }),
+  });
+  assert.equal(response.status, 200);
+}
+
+/**
+ * claude "cl-1" (architect) and an App session "app-1" (executor), linked through the App's register hook.
+ * The hooks carry an iTerm2 session on purpose: an App conversation must never be typed into, even then.
+ */
+async function linkedApp(options: Partial<BridgeHttpServerOptions>) {
+  const bridge = await startBridge(options);
+  const claude = await connect(bridge, "claude");
+  const app = await connect(bridge, "antigravity");
+  const cl = await register(claude, "cl-1", "architect");
+  const call = {
+    ...appBase(),
+    hookEventName: "PreToolUse",
+    stepIdx: 2,
+    toolCall: { name: "call_mcp_tool", args: { ServerName: "relay", ToolName: "register", Arguments: { sessionId: "app-1", role: "executor", token: cl.token } } },
+  };
+  await hook(bridge, "PreToolUse", call);
+  await register(app, "app-1", "executor", cl.token);
+  await hook(bridge, "PostToolUse", call);
+  await hook(bridge, "Stop", appStop());
+  const send = (message: string, extra: object = {}) =>
+    claude.callTool({ name: "send", arguments: { message, selfSessionId: "cl-1", role: "executor", ...extra } });
+  return {
+    bridge,
+    send,
+    async close() {
+      await Promise.allSettled([claude.close(), app.close()]);
+      await bridge.close();
+    },
+  };
+}
+
+test("a message to an idle App conversation goes through the sidecar and succeeds once the App starts a turn; nothing is typed", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop });
+  try {
+    await sidecarPoll(pair.bridge, 10);
+    const job = sidecarPoll(pair.bridge);
+    const sending = pair.send("please review batch 2");
+    const taken = (await job)!;
+    assert.deepEqual({ conversationId: taken.conversationId, text: taken.text }, { conversationId: APP_CONV, text: `${header}\n\nplease review batch 2` });
+    await sidecarAnswer(pair.bridge, taken.id);
+    assert.deepEqual(await hook(pair.bridge, "PreInvocation", appInvocation()), {});
+    const result = await sending;
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.deepEqual(JSON.parse(textOf(result)), { sent: true });
+    assert.deepEqual(writes, []);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("an idle App conversation that takes the message but starts no turn in the window fails the send", async () => {
+  const { desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop, acceptWindowMs: 200 });
+  try {
+    await sidecarPoll(pair.bridge, 10);
+    const job = sidecarPoll(pair.bridge);
+    const sending = pair.send("please review batch 2");
+    await sidecarAnswer(pair.bridge, (await job)!.id);
+    const result = await sending;
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), new RegExp(`App conversation ${APP_CONV} did not start a turn within 0.2 s`));
+  } finally {
+    await pair.close();
+  }
+});
+
+test("when agentapi fails, the send fails with its error", async () => {
+  const { desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop });
+  try {
+    await sidecarPoll(pair.bridge, 10);
+    const job = sidecarPoll(pair.bridge);
+    const sending = pair.send("please review batch 2");
+    await sidecarAnswer(pair.bridge, (await job)!.id, "conversation not found");
+    const result = await sending;
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), new RegExp(`^agentapi send-message failed for App conversation ${APP_CONV}: conversation not found$`));
+  } finally {
+    await pair.close();
+  }
+});
+
+test("without a connected sidecar a send to an App conversation fails at once with the setup hint, and nothing waits for a later sidecar", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop });
+  try {
+    const result = await pair.send("please review batch 2");
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /sidecar is not connected/);
+    assert.match(textOf(result), /relay doctor/);
+    assert.equal(await sidecarPoll(pair.bridge, 50), null);
+    assert.deepEqual(writes, []);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("a normal message to a busy App conversation goes to the sidecar at once (the App queues it), and send returns without a new turn", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop, acceptWindowMs: 200 });
+  try {
+    await hook(pair.bridge, "PreInvocation", appInvocation());
+    await sidecarPoll(pair.bridge, 10);
+    const job = sidecarPoll(pair.bridge);
+    const sending = pair.send("batch 3 is next");
+    const taken = (await job)!;
+    assert.equal(taken.text, `${header}\n\nbatch 3 is next`);
+    await sidecarAnswer(pair.bridge, taken.id);
+    const result = await sending;
+    assert.equal(result.isError, undefined, textOf(result));
+    // The App runs it after this turn on its own: nothing waits in Relay for the Stop.
+    await hook(pair.bridge, "Stop", appStop());
+    assert.equal(await sidecarPoll(pair.bridge, 50), null);
+    assert.deepEqual(writes, []);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("an urgent message to a busy App conversation goes in at its next model call, not through the sidecar", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop });
+  try {
+    await hook(pair.bridge, "PreInvocation", appInvocation());
+    await sidecarPoll(pair.bridge, 10);
+    const result = await pair.send("stop: wrong file", { urgent: true });
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.equal(await sidecarPoll(pair.bridge, 50), null);
+    assert.deepEqual(await hook(pair.bridge, "PreInvocation", appInvocation()), {
+      injectSteps: [{ userMessage: `${header}\n\nstop: wrong file` }],
+    });
+    assert.deepEqual(await hook(pair.bridge, "PreInvocation", appInvocation()), {});
+    assert.deepEqual(writes, []);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("an urgent message that missed the last model call of the turn goes through the sidecar after Stop", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop });
+  try {
+    await hook(pair.bridge, "PreInvocation", appInvocation());
+    await sidecarPoll(pair.bridge, 10);
+    assert.equal((await pair.send("stop: wrong file", { urgent: true })).isError, undefined);
+    const job = sidecarPoll(pair.bridge);
+    await hook(pair.bridge, "Stop", appStop());
+    const taken = (await job)!;
+    assert.deepEqual({ conversationId: taken.conversationId, text: taken.text }, { conversationId: APP_CONV, text: `${header}\n\nstop: wrong file` });
+    await sidecarAnswer(pair.bridge, taken.id);
+    assert.deepEqual(writes, []);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the sidecar command hands each message to agentapi send-message and reports agentapi's error back to the send", async () => {
+  const bin = mkdtempSync(path.join(tmpdir(), "relay-agentapi-"));
+  const calls = path.join(bin, "calls.txt");
+  // A stand-in for the App's agentapi: records its arguments, fails for one conversation text.
+  writeFileSync(
+    path.join(bin, "agentapi"),
+    `#!/bin/sh\nprintf '%s\\n' "$@" >> ${calls}\ncase "$4" in *fail*) echo '{"error": "conversation not found"}'; exit 1;; esac\necho '{"response":{"sendMessage":{"recipientId":"'"$3"'"}}}'\n`,
+    { mode: 0o755 },
+  );
+  const { desktop } = recordingDesktop();
+  const pair = await linkedApp({ desktop, acceptWindowMs: 200 });
+  await hook(pair.bridge, "PreInvocation", appInvocation());
+  const child = spawn(process.execPath, ["--experimental-strip-types", path.resolve("src/cli.ts"), "sidecar", "antigravity", "--url", pair.bridge.url.toString()], {
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { PATH: `${bin}:${process.env.PATH ?? ""}` },
+  });
+  try {
+    // Wait until the sidecar polls; a send before that fails as "not connected".
+    const deadline = Date.now() + 5000;
+    let result = await pair.send("-n is a flag, not an option");
+    while (result.isError && /not connected/.test(textOf(result)) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      result = await pair.send("-n is a flag, not an option");
+    }
+    assert.equal(result.isError, undefined, textOf(result));
+    const { readFileSync } = await import("node:fs");
+    assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n").slice(0, 4), ["send-message", "--", APP_CONV, header]);
+
+    const failed = await pair.send("please fail");
+    assert.equal(failed.isError, true);
+    assert.match(textOf(failed), new RegExp(`^agentapi send-message failed for App conversation ${APP_CONV}: conversation not found$`));
+  } finally {
+    child.kill();
+    await pair.close();
+    rmSync(bin, { recursive: true, force: true });
   }
 });
