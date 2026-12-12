@@ -62,6 +62,7 @@ function recordingDesktop(onWrite: (write: Write) => Promise<void> = async () =>
       async codexComposerEnterBehavior() { return "enter" as const; },
       async codexTurnRunning() { return false; },
       async codexAccepted() { return true; },
+      async codexQueue() {},
       async itermWrite(id: string, text: string) {
         const write = { id, text };
         writes.push(write);

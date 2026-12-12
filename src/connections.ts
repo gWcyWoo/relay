@@ -46,6 +46,12 @@ export interface DesktopDriver extends AntigravityDesktop {
    * Codex's rollout and queue until `timeoutMs`.
    */
   codexAccepted(threadId: string, since: Date, timeoutMs: number): Promise<boolean>;
+  /**
+   * Put a message in the Codex thread's follow-up queue and wake the thread. Codex desktop
+   * starts it as a new turn when the thread is idle, or after the running turn ends.
+   * Needs no focus and no keystroke. Throws if the message was not queued.
+   */
+  codexQueue(threadId: string, text: string): Promise<void>;
   /** Whether this process may control iTerm2 through Apple Events (macOS Automation permission). */
   canControlIterm(): Promise<boolean>;
   /** The agy hook events that do not run `relay hook antigravity <event>` in agy's global hooks.json. */
@@ -195,6 +201,18 @@ function loadSqlite(): Promise<typeof import("node:sqlite")> {
   return sqlite;
 }
 
+/** The Codex CLI inside the ChatGPT app; its `queue` command writes the app's follow-up queue. */
+const CODEX_CLI = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+
+/** The display name of the app macOS has in front. System Events' "frontmost" can be wrong; lsappinfo is not. */
+async function frontAppName(): Promise<string> {
+  const asn = (await run("lsappinfo", ["front"])).stdout.trim();
+  const info = (await run("lsappinfo", ["info", "-only", "name", asn])).stdout;
+  const name = /"LSDisplayName"="(.*)"/.exec(info)?.[1];
+  if (name === undefined) throw new Error(`lsappinfo gave no front app name: ${info.trim() || asn}`);
+  return name;
+}
+
 export const macDesktop: DesktopDriver = {
   async open(url) {
     await run("open", [url]);
@@ -202,11 +220,16 @@ export const macDesktop: DesktopDriver = {
   async submit(appName, keys) {
     // The deep link focuses the composer; Return submits it. Needs Accessibility
     // permission for the app that launched Relay (System Settings > Privacy & Security).
-    await run("osascript", [
-      "-e", `tell application "${appName}" to activate`,
-      "-e", "delay 1",
-      "-e", returnKeystrokeScript(appName, keys),
-    ]);
+    // macOS may refuse to bring the app forward for a background Relay: the active app
+    // only yields and Finder comes to the front. A keystroke always goes to the front app,
+    // so Return is pressed only when the app is really in front.
+    let front = "";
+    for (let attempt = 0; attempt < 3 && front !== appName; attempt++) {
+      await run("osascript", ["-e", `tell application "${appName}" to activate`, "-e", "delay 1"]);
+      front = await frontAppName();
+    }
+    if (front !== appName) throw new Error(`${appName} did not come to the front (the front app is ${front}), so Relay pressed no key`);
+    await run("osascript", ["-e", returnKeystrokeScript(appName, keys)]);
   },
   async appInstalled(appName) {
     try {
@@ -269,6 +292,13 @@ export const macDesktop: DesktopDriver = {
       if (Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, Math.min(500, deadline - Date.now())));
     }
+  },
+  async codexQueue(threadId, text) {
+    // The CLI bundled with the app matches the app's queue format. The wake link makes the
+    // app resume the thread if its queue is not empty (it also starts a closed app); it
+    // opens no window, and -g keeps the app in the background.
+    await run(CODEX_CLI, ["queue", "--thread", threadId, "--message", text]);
+    await run("open", ["-g", `codex://threads/wake/${encodeURIComponent(threadId)}`]);
   },
   async itermWrite(sessionUuid, text) {
     // `write text` types into the session as if typed and ends with Return; agy queues it
@@ -474,11 +504,13 @@ const claude: ProviderStrategy = {
 };
 
 /**
- * Codex desktop (ChatGPT.app). Its MCP client cannot be pushed to, but the app
- * handles `codex://threads/<id>?prompt=` by opening that thread with the prompt
- * prefilled, and the Codex sessionId is its thread id. A request from Codex still
- * blocks in send for the reply; this path is for messages sent while Codex is idle,
- * including a reply that comes after Codex ended the turn that called send.
+ * Codex desktop (ChatGPT.app). Its MCP client cannot be pushed to, and the Codex
+ * sessionId is its thread id. A request from Codex still blocks in send for the reply;
+ * this path is for messages sent while Codex is idle, including a reply that comes
+ * after Codex ended the turn that called send. A normal message goes into the
+ * thread's follow-up queue through the app's `codex queue`; an urgent one opens
+ * `codex://threads/<id>?prompt=` and is submitted with a keystroke, because only the
+ * composer can steer a running turn.
  */
 const codex: ProviderStrategy = {
   connect: ({ sessionId, desktop }) => ({
@@ -489,7 +521,23 @@ const codex: ProviderStrategy = {
     // in its thread history, so a reply after that point goes through the deep link.
     attending: async (since) => !(await desktop.codexTurnEnded(sessionId, since)),
     async deliver(message, from, { urgent }) {
-      // While a turn runs, the app's follow-up mode decides whether new input queues or steers,
+      const who = from.role ? ` (role "${from.role}")` : "";
+      const reply = from.role ? `send(role="${from.role}")` : `send(target="${from.sessionId}")`;
+      const header = `[Relay] from ${from.provider}${who}. Reply with ${reply}.`;
+      const text = `${header}\n\n${message}`;
+      // A normal message waits behind a running turn, which is what the app's queue does;
+      // it needs no focus, so macOS cannot misdirect it.
+      if (!urgent) {
+        try {
+          await desktop.codexQueue(sessionId, text);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(`Codex thread ${sessionId} did not get the message: ${reason}`);
+        }
+        return;
+      }
+      // An urgent message must steer the running turn. Only the composer can do that:
+      // the app's follow-up mode decides whether new input queues or steers,
       // and one key combination does the opposite for a single message. Which combination
       // depends on how the composer submits: Enter → Cmd+Return; Cmd+Enter → Cmd+Shift+Return.
       // Idle threads take the message as a new turn, so only the plain submit key is needed.
@@ -498,12 +546,9 @@ const codex: ProviderStrategy = {
         desktop.codexComposerEnterBehavior(),
         desktop.codexTurnRunning(sessionId),
       ]);
-      const invert = running && (urgent ? mode === "queue" : mode !== "queue");
+      const invert = running && mode === "queue";
       const keys: SubmitKeys = enter === "enter" ? { command: invert, shift: false } : { command: true, shift: invert };
-      const who = from.role ? ` (role "${from.role}")` : "";
-      const reply = from.role ? `send(role="${from.role}")` : `send(target="${from.sessionId}")`;
-      const header = `[Relay] from ${from.provider}${who}. Reply with ${reply}.`;
-      const url = `codex://threads/${encodeURIComponent(sessionId)}?prompt=${encodeURIComponent(`${header}\n\n${message}`)}`;
+      const url = `codex://threads/${encodeURIComponent(sessionId)}?prompt=${encodeURIComponent(text)}`;
       const since = new Date();
       await desktop.open(url);
       try {
@@ -529,12 +574,12 @@ const codex: ProviderStrategy = {
   requirements: (desktop) => [
     {
       name: "ChatGPT desktop app installed",
-      fix: "Install the ChatGPT desktop app; it registers the codex:// scheme Relay uses to reach Codex threads.",
+      fix: "Install the ChatGPT desktop app; Relay queues Codex messages with the codex CLI inside it and opens urgent ones through its codex:// scheme.",
       check: () => desktop.appInstalled("ChatGPT"),
     },
     {
       name: "Accessibility permission for the app that launched Relay",
-      fix: "System Settings > Privacy & Security > Accessibility: enable the app you start Relay from (e.g. Terminal). Without it messages land in the Codex composer but are not submitted.",
+      fix: "System Settings > Privacy & Security > Accessibility: enable the app you start Relay from (e.g. Terminal). Without it urgent messages land in the Codex composer but are not submitted.",
       check: () => desktop.canSendKeystrokes(),
     },
     {

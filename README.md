@@ -69,10 +69,10 @@ token 指向另一台机器时,两台 Relay 之间通过 HTTP 绑定,并且先�
 ### 消息怎么送达
 
 - **Claude** 通过 Claude Code 的 channel 收推送,所以它的 `send` 立即返回。桌面应用里创建的会话收不到推送,请按上面的方式从终端启动。
-- **Codex** 无法被推送。它的 `send` 会阻塞到回复到达并把回复返回,4 分钟没回复就返回一句说明(Codex 客户端会在 5 分钟时放弃工具调用)。Codex 空闲、已放弃等待、或已结束调用 `send` 的那个回合时,消息通过 `codex://threads/<id>?prompt=` 深链接打开 Codex 桌面端并用按键提交。
+- **Codex** 无法被推送。它的 `send` 会阻塞到回复到达并把回复返回,4 分钟没回复就返回一句说明(Codex 客户端会在 5 分钟时放弃工具调用)。Codex 空闲、已放弃等待、或已结束调用 `send` 的那个回合时,Relay 用 ChatGPT 应用自带的 `codex queue` 把消息放进线程的队列:线程空闲时应用立即开新一轮,忙时排在当前回合之后。这一步不需要窗口焦点,也不按键。
 - **Antigravity(`agy`)** 也无法被推送,Relay 靠它的 hooks 跟踪会话:`register` 那次工具调用告诉 Relay 会话在哪个对话、哪个 iTerm2 标签页,之后每个事件告诉 Relay `agy` 是空闲、在调模型、还是在跑工具。它的 `send` 最多阻塞 150 秒(`agy` 在 3 分钟时放弃工具调用)。`agy` 空闲时,消息直接打进它的 iTerm2 标签页,作为新一轮;忙时消息留在 Relay,等回合结束再打进去;紧急消息在下一次模型调用前作为用户消息插入当前回合。`agy` 在跑工具时(可能开着权限对话框,回车就是批准)Relay 从不打字。不在 iTerm2 里的 `agy` 在下一次模型调用时收到消息。
 - **Antigravity 桌面应用** 用同样的 hooks 跟踪会话(对话文件在 `~/.gemini/antigravity/brain/` 下的就是桌面应用的对话)。Relay 从不在应用窗口里打字:消息交给 Relay 的 sidecar,由它在应用内运行 `agentapi send-message`。对话空闲时消息开启新一轮,应用在 10 秒内没有开始这一轮,`send` 就报错;忙时应用自己把消息排到当前回合之后;紧急消息在下一次模型调用前插入当前回合。sidecar 没连上时 `send` 立即报错并给出安装方法。
-- **紧急消息。** 消息到达时 Codex 正在跑回合,默认排在后面。`urgent: true` 会插入当前回合:Relay 从 `~/.codex/config.toml` 读取应用的 follow-up 模式和 Enter 设置,从线程的 rollout 判断是否有回合在跑,然后按 Return、Cmd+Return 或 Cmd+Shift+Return 中能得到目标行为的那个组合。
+- **紧急消息。** 消息到达时 Codex 正在跑回合,默认排在后面。`urgent: true` 会插入当前回合,只有输入框能做到这一点:消息通过 `codex://threads/<id>?prompt=` 深链接打开 Codex 桌面端,Relay 从 `~/.codex/config.toml` 读取应用的 follow-up 模式和 Enter 设置,从线程的 rollout 判断是否有回合在跑,然后按 Return、Cmd+Return 或 Cmd+Shift+Return 中能得到目标行为的那个组合。
 
 ### 命令
 
@@ -89,7 +89,7 @@ relay sidecar antigravity          # Antigravity 桌面应用的 sidecar,由应�
 
 ### 已知限制
 
-- 给 Codex 投递靠驱动桌面应用:需要 ChatGPT 应用、`codex://` 协议、以及给启动 Relay 的应用(通常是终端)开辅助功能权限。Codex CLI 会话只有阻塞在 `send` 里时才能收到消息。
+- 给 Codex 投递需要 ChatGPT 应用(普通消息用它自带的 `codex` CLI 排队)。紧急消息靠驱动桌面应用:需要 `codex://` 协议、给启动 Relay 的应用(通常是终端)开辅助功能权限,并且 macOS 要允许把 ChatGPT 切到前台。Codex CLI 会话只有阻塞在 `send` 里时才能收到消息。
 - Relay 读取 Codex 自己的文件来判断线程状态(`~/.codex/thread_history_1.sqlite`、`state_5.sqlite`、rollout 文件),按键规则取自桌面应用的包。Codex 升级可能改变其中任何一项;`relay doctor` 和 `register` 会报告失效的项,不猜。
 - `agy` 的投递基于 1.3.5 实测的 hooks 行为和 3 分钟工具超时;`agy` 升级可能改变它们。hooks 只装在工作区 `.agents/hooks.json` 里时,`relay doctor` 仍报缺失。空闲的 `agy` 若开在 iTerm2 之外,消息要等它下一次调模型才送达。
 - Antigravity 桌面应用的投递基于 2.37.0 实测的 `agentapi` 和 hooks 行为。`agentapi` 对不存在的对话也返回成功,所以 Relay 以应用开始新一轮为准。sidecar 只连 `http://127.0.0.1:8765`;Relay 用别的端口时,在 `sidecar.json` 的 `args` 里加 `--url`。应用会为 sidecar 自动建一个名为 relay 的项目;这类项目无人值守,应用会不经询问直接拒绝 Relay 工具的调用,所以要在普通项目里自己开的对话中注册。
@@ -206,8 +206,10 @@ with the target's token, and only with it.
 - **Codex** cannot be pushed to. Its `send` blocks until the reply arrives and
   returns it, giving up after 4 minutes with a note (the Codex client abandons
   a tool call at 5). When Codex is idle, gave up waiting, or ended the turn
-  that called `send`, the message is opened in the Codex desktop app through a
-  `codex://threads/<id>?prompt=` link and submitted with a keystroke.
+  that called `send`, Relay puts the message in the thread's queue with the
+  `codex queue` command inside the ChatGPT app: the app starts it at once when
+  the thread is idle, or after the running turn. This needs no window focus and
+  no keystroke.
 - **Antigravity (`agy`)** cannot be pushed to either; Relay follows it through
   its hooks. The `register` tool call tells Relay the session's conversation
   and iTerm2 tab, and every event tells it whether `agy` is idle, calling the
@@ -228,7 +230,9 @@ with the target's token, and only with it.
   before the next model call. Without a connected sidecar, `send` fails at
   once and says how to install it.
 - **Urgent messages.** A message that reaches a running Codex turn normally
-  waits behind it. `urgent: true` steers the running turn instead: Relay reads
+  waits behind it. `urgent: true` steers the running turn instead, which only
+  the composer can do: the message is opened through a
+  `codex://threads/<id>?prompt=` link, and Relay reads
   the app's follow-up mode and Enter setting from `~/.codex/config.toml`,
   checks the thread's rollout for an open turn, and presses Return,
   Cmd+Return or Cmd+Shift+Return, whichever the app maps to the wanted
@@ -249,9 +253,10 @@ relay sidecar antigravity          # the Antigravity app's sidecar, started by t
 
 ### Known limits
 
-- Codex delivery drives the desktop app: it needs the ChatGPT app, the
-  `codex://` scheme, and Accessibility permission for the app that launched
-  Relay (Terminal, usually). Codex CLI sessions can only receive while they
+- Codex delivery needs the ChatGPT app (normal messages are queued with the
+  `codex` CLI inside it). Urgent messages drive the desktop app: they need the
+  `codex://` scheme, Accessibility permission for the app that launched Relay
+  (Terminal, usually), and macOS must let ChatGPT come to the front. Codex CLI sessions can only receive while they
   are blocked in `send`.
 - Relay reads Codex's own files to know a thread's state
   (`~/.codex/thread_history_1.sqlite`, `state_5.sqlite`, rollout files) and

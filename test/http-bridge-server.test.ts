@@ -26,6 +26,7 @@ const idleDesktop = {
   async codexComposerEnterBehavior() { return "enter" as const; },
   async codexTurnRunning() { return false; },
   async codexAccepted() { return true; },
+  async codexQueue() {},
   async itermWrite() {},
   async canControlIterm() { return true; },
   async antigravityHooksMissing() { return []; },
@@ -534,12 +535,17 @@ test("when a registered transport closes, the one fresh unregistered transport i
   }
 });
 
-test("a message to an idle codex session is delivered through the codex:// deep link and submitted", async () => {
+test("a normal message to codex is queued in its thread, idle or busy, with no deep link or keystroke", async () => {
   const calls: string[] = [];
+  let running = false;
+  let mode: "queue" | "steer" | "interrupt" = "queue";
   const desktop = {
     ...idleDesktop,
     async open(url: string) { calls.push(`open ${url}`); },
-    async submit(app: string, k: Keys) { calls.push(`submit ${app} command=${k.command} shift=${k.shift}`); },
+    async submit(app: string) { calls.push(`submit ${app}`); },
+    async codexQueue(threadId: string, text: string) { calls.push(`queue ${threadId}\n${text}`); },
+    async codexTurnRunning() { return running; },
+    async codexFollowUpMode() { return mode; },
   };
   const bridge = await startBridge({ desktop });
   const claude = await connect(bridge, "claude");
@@ -547,34 +553,60 @@ test("a message to an idle codex session is delivered through the codex:// deep 
   try {
     const cl = await register(claude, "cl-1", "architect");
     await register(codex, "thread-42", "executor", cl.token);
-    const result = await claude.callTool({
-      name: "send",
-      arguments: { message: "please implement the login page", selfSessionId: "cl-1", target: "codex" },
-    });
-    assert.equal(result.isError, undefined);
-    assert.equal(calls.length, 2);
-    const url = new URL(calls[0].replace("open ", ""));
-    assert.equal(url.protocol, "codex:");
-    assert.equal(url.host, "threads");
-    assert.equal(url.pathname, "/thread-42");
-    const prompt = url.searchParams.get("prompt") ?? "";
-    assert.match(prompt, /^\[Relay\] from claude \(role "architect"\)\. Reply with send\(role="architect"\)\./);
-    assert.match(prompt, /please implement the login page$/);
-    assert.equal(calls[1], "submit ChatGPT command=false shift=false");
+    const expected =
+      'queue thread-42\n[Relay] from claude (role "architect"). Reply with send(role="architect").\n\nplease implement the login page';
+    for (const [r, m] of [[false, "queue"], [true, "queue"], [true, "steer"], [true, "interrupt"]] as const) {
+      running = r;
+      mode = m;
+      const result = await claude.callTool({
+        name: "send",
+        arguments: { message: "please implement the login page", selfSessionId: "cl-1", target: "codex" },
+      });
+      assert.equal(result.isError, undefined, `running=${r} mode=${m}: ${textOf(result)}`);
+      assert.deepEqual(calls.splice(0), [expected], `running=${r} mode=${m}`);
+    }
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
     await bridge.close();
   }
 });
 
-test("the submit keys follow Codex's Enter setting, whether a turn is running, its follow-up mode and urgency", async () => {
+test("when codex queue fails, the send fails visibly, names the thread and falls back to nothing", async () => {
+  const calls: string[] = [];
+  const desktop = {
+    ...idleDesktop,
+    async open(url: string) { calls.push(`open ${url}`); },
+    async submit(app: string) { calls.push(`submit ${app}`); },
+    async codexQueue() { throw new Error("no thread named thread-42 in queue store"); },
+  };
+  const bridge = await startBridge({ desktop });
+  const claude = await connect(bridge, "claude");
+  const codex = await connect(bridge, "codex");
+  try {
+    const cl = await register(claude, "cl-1", "architect");
+    await register(codex, "thread-42", "executor", cl.token);
+    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex" } });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /Codex thread thread-42 did not get the message: no thread named thread-42 in queue store/);
+    assert.deepEqual(calls, []);
+  } finally {
+    await Promise.allSettled([claude.close(), codex.close()]);
+    await bridge.close();
+  }
+});
+
+test("an urgent message goes through the deep link; its keys follow Codex's Enter setting, a running turn and the follow-up mode", async () => {
   const submits: Keys[] = [];
+  const opens: string[] = [];
+  const queued: string[] = [];
   let mode: "queue" | "steer" | "interrupt" = "queue";
   let enter: "enter" | "cmdIfMultiline" | "cmdAlways" = "enter";
   let running = false;
   const desktop = {
     ...idleDesktop,
+    async open(url: string) { opens.push(url); },
     async submit(_app: string, k: Keys) { submits.push(k); },
+    async codexQueue(threadId: string) { queued.push(threadId); },
     async codexFollowUpMode() { return mode; },
     async codexComposerEnterBehavior() { return enter; },
     async codexTurnRunning(threadId: string) { return threadId === "thread-42" && running; },
@@ -585,46 +617,47 @@ test("the submit keys follow Codex's Enter setting, whether a turn is running, i
   try {
     const cl = await register(claude, "cl-1", "architect");
     await register(codex, "thread-42", "executor", cl.token);
-    const send = async (urgent: boolean) => {
-      const r = await claude.callTool({ name: "send", arguments: { message: "stop, wrong file", selfSessionId: "cl-1", target: "codex", urgent } });
+    const send = async () => {
+      const r = await claude.callTool({ name: "send", arguments: { message: "stop, wrong file", selfSessionId: "cl-1", target: "codex", urgent: true } });
       assert.equal(r.isError, undefined);
+      assert.equal(opens.length, 1);
+      assert.equal(new URL(opens[0]).pathname, "/thread-42");
+      assert.match(new URL(opens.pop() ?? "").searchParams.get("prompt") ?? "", /stop, wrong file$/);
+      assert.equal(submits.length, 1);
       return submits.pop();
     };
-    // Enter submits (the app default). Idle: plain Return, urgency is moot.
+    // Enter submits (the app default). Idle: plain Return in every mode.
     for (const m of ["queue", "steer", "interrupt"] as const) {
       mode = m;
-      assert.deepEqual(await send(true), keys(false));
-      assert.deepEqual(await send(false), keys(false));
+      assert.deepEqual(await send(), keys(false));
     }
     // A turn is running: Cmd+Return does the opposite of the configured mode.
     running = true;
     mode = "queue";
-    assert.deepEqual(await send(true), keys(true), "queue mode, urgent: invert to steer");
-    assert.deepEqual(await send(false), keys(false), "queue mode, not urgent: queue as configured");
+    assert.deepEqual(await send(), keys(true), "queue mode: invert to steer");
     for (const m of ["steer", "interrupt"] as const) {
       mode = m;
-      assert.deepEqual(await send(true), keys(false), `${m} mode, urgent: as configured`);
-      assert.deepEqual(await send(false), keys(true), `${m} mode, not urgent: invert to queue`);
+      assert.deepEqual(await send(), keys(false), `${m} mode: as configured`);
     }
     // Cmd+Enter submits: the inverse is Cmd+Shift+Return, and idle submits need Cmd too.
     for (const e of ["cmdIfMultiline", "cmdAlways"] as const) {
       enter = e;
       running = false;
-      assert.deepEqual(await send(true), keys(true, false));
+      assert.deepEqual(await send(), keys(true, false));
       running = true;
       mode = "queue";
-      assert.deepEqual(await send(true), keys(true, true));
-      assert.deepEqual(await send(false), keys(true, false));
+      assert.deepEqual(await send(), keys(true, true));
       mode = "steer";
-      assert.deepEqual(await send(false), keys(true, true));
+      assert.deepEqual(await send(), keys(true, false));
     }
+    assert.deepEqual(queued, [], "an urgent message is never queued");
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
     await bridge.close();
   }
 });
 
-test("a submission the app did not take within the window fails visibly instead of reporting sent", async () => {
+test("an urgent submission the app did not take within the window fails visibly instead of reporting sent", async () => {
   const desktop = { ...idleDesktop, async codexAccepted() { return false; } };
   const bridge = await startBridge({ desktop });
   const claude = await connect(bridge, "claude");
@@ -632,7 +665,7 @@ test("a submission the app did not take within the window fails visibly instead 
   try {
     const cl = await register(claude, "cl-1", "architect");
     await register(codex, "thread-42", "executor", cl.token);
-    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex" } });
+    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex", urgent: true } });
     assert.equal(result.isError, true);
     assert.match(textOf(result), /thread thread-42 did not accept the message within \d+ s .*locked/);
   } finally {
@@ -641,7 +674,7 @@ test("a submission the app did not take within the window fails visibly instead 
   }
 });
 
-test("when the desktop cannot submit, send fails visibly but says the message is in the composer", async () => {
+test("when the desktop cannot submit an urgent message, send fails visibly but says the message is in the composer", async () => {
   const desktop = {
     ...idleDesktop,
     async submit() { throw new Error("osascript is not allowed to send keystrokes"); },
@@ -653,7 +686,7 @@ test("when the desktop cannot submit, send fails visibly but says the message is
   try {
     const cl = await register(claude, "cl-1", "architect");
     await register(codex, "thread-42", "executor", cl.token);
-    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex" } });
+    const result = await claude.callTool({ name: "send", arguments: { message: "task", selfSessionId: "cl-1", target: "codex", urgent: true } });
     assert.equal(result.isError, true);
     assert.match(textOf(result), /in the Codex composer for thread thread-42 but was not submitted: osascript is not allowed/);
   } finally {
@@ -694,12 +727,12 @@ test("an unknown session ID gets 404 so the client re-initializes", async () => 
   }
 });
 
-test("a reply that comes after codex ended the turn that called send goes through the deep link", async () => {
+test("a reply that comes after codex ended the turn that called send is queued in its thread", async () => {
   const calls: string[] = [];
   let turnEnded = false;
   const desktop = {
     ...idleDesktop,
-    async open(url: string) { calls.push(url); },
+    async codexQueue(threadId: string, text: string) { calls.push(`${threadId}: ${text}`); },
     async codexTurnEnded(threadId: string) { return threadId === "thread-42" && turnEnded; },
   };
   const bridge = await startBridge({ desktop });
@@ -718,7 +751,7 @@ test("a reply that comes after codex ended the turn that called send goes throug
     const reply = await claude.callTool({ name: "send", arguments: { message: "bound retries to the new candidate", selfSessionId: "cl-1", target: "codex" } });
     assert.equal(reply.isError, undefined);
     assert.equal(calls.length, 1);
-    assert.equal(new URL(calls[0]).pathname, "/thread-42");
+    assert.match(calls[0], /^thread-42: \[Relay\] from claude[\s\S]*bound retries to the new candidate$/);
     assert.match(textOf(await blocked), /^\[Relay\] The reply arrived after you stopped reading this send/);
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
@@ -726,9 +759,9 @@ test("a reply that comes after codex ended the turn that called send goes throug
   }
 });
 
-test("a codex send with wait=false returns once delivered; a later answer arrives through the deep link", async () => {
-  const opens: string[] = [];
-  const bridge = await startBridge({ desktop: { ...idleDesktop, async open(url: string) { opens.push(url); } } });
+test("a codex send with wait=false returns once delivered; a later answer is queued in its thread", async () => {
+  const queued: string[] = [];
+  const bridge = await startBridge({ desktop: { ...idleDesktop, async codexQueue(threadId: string, text: string) { queued.push(`${threadId}: ${text}`); } } });
   const claude = await connect(bridge, "claude");
   const codex = await connect(bridge, "codex");
   try {
@@ -749,9 +782,8 @@ test("a codex send with wait=false returns once delivered; a later answer arrive
 
     const reply = await claude.callTool({ name: "send", arguments: { message: "thanks, start batch 3", selfSessionId: "cl-1", role: "executor" } });
     assert.equal(reply.isError, undefined);
-    assert.equal(opens.length, 1);
-    assert.equal(new URL(opens[0]).pathname, "/thread-42");
-    assert.match(decodeURIComponent(opens[0]), /thanks, start batch 3$/);
+    assert.equal(queued.length, 1);
+    assert.match(queued[0], /^thread-42: [\s\S]*thanks, start batch 3$/);
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
     await bridge.close();
@@ -759,8 +791,8 @@ test("a codex send with wait=false returns once delivered; a later answer arrive
 });
 
 test("a codex send gives up waiting at the relay's limit, before the codex client's own timeout", async () => {
-  const opens: string[] = [];
-  const bridge = await startBridge({ waitLimitMs: 100, desktop: { ...idleDesktop, async open(url: string) { opens.push(url); } } });
+  const queued: string[] = [];
+  const bridge = await startBridge({ waitLimitMs: 100, desktop: { ...idleDesktop, async codexQueue(threadId: string) { queued.push(threadId); } } });
   const claude = await connect(bridge, "claude");
   const codex = await connect(bridge, "codex");
   try {
@@ -775,7 +807,7 @@ test("a codex send gives up waiting at the relay's limit, before the codex clien
     assert.deepEqual((await stateOf(bridge)).waiting, []);
     const late = await claude.callTool({ name: "send", arguments: { message: "noted", selfSessionId: "cl-1", target: "codex" } });
     assert.equal(late.isError, undefined);
-    assert.equal(opens.length, 1);
+    assert.deepEqual(queued, ["thread-42"]);
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
     await bridge.close();
@@ -783,8 +815,8 @@ test("a codex send gives up waiting at the relay's limit, before the codex clien
 });
 
 test("a codex session stays reachable after its MCP client tears the session down; a claude session does not", async () => {
-  const opens: string[] = [];
-  const bridge = await startBridge({ disconnectGraceMs: 50, desktop: { ...idleDesktop, async open(url: string) { opens.push(url); } } });
+  const queued: string[] = [];
+  const bridge = await startBridge({ disconnectGraceMs: 50, desktop: { ...idleDesktop, async codexQueue(threadId: string) { queued.push(threadId); } } });
   const claude = await connect(bridge, "claude");
   const codex = await connect(bridge, "codex");
   const claude2 = await connect(bridge, "claude", "claude-2");
@@ -801,7 +833,7 @@ test("a codex session stays reachable after its MCP client tears the session dow
 
     const result = await claude.callTool({ name: "send", arguments: { message: "still there?", selfSessionId: "cl-1", target: "codex" } });
     assert.equal(result.isError, undefined);
-    assert.equal(opens.length, 1);
+    assert.deepEqual(queued, ["thread-42"]);
 
     // Claude needs its transport for pushes, so closing it does mean disconnected.
     await claude2.close();
