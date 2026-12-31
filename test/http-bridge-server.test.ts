@@ -348,7 +348,7 @@ test("every provider gets the same tools and any provider name is accepted; only
   const gemini = await connect(bridge, "gemini");
   const codex = await connect(bridge, "codex");
   try {
-    const expected = ["register", "send", "unregister"];
+    const expected = ["kick", "register", "send", "unregister"];
     assert.deepEqual((await claude.listTools()).tools.map((t) => t.name).sort(), expected);
     assert.deepEqual((await gemini.listTools()).tools.map((t) => t.name).sort(), expected);
     assert.deepEqual((await codex.listTools()).tools.map((t) => t.name).sort(), expected);
@@ -981,6 +981,169 @@ test("binding to a relay that cannot be reached, or that cannot call back, fails
   } finally {
     await Promise.allSettled([claude.close(), codex.close()]);
     await Promise.allSettled([relayA.close(), relayB.close()]);
+  }
+});
+
+test("owner kicks a local member via MCP: drops only that pair, pushes nothing, fails matching wait, and allows re-bind", async () => {
+  const queued: string[] = [];
+  const bridge = await startBridge({ desktop: { ...idleDesktop, async codexQueue(threadId: string) { queued.push(threadId); } } });
+  const owner = await connect(bridge, "claude", "owner");
+  const other = await connect(bridge, "claude", "other");
+  const member = await connect(bridge, "codex", "member");
+  const ownerPushes = channelMessages(owner);
+  const otherPushes = channelMessages(other);
+  try {
+    const ow = await register(owner, "cl-1", "architect");
+    const ot = await register(other, "cl-2", "reviewer");
+    const mx = await register(member, "cx-1", "executor", ow.token);
+    await register(member, "cx-1", "executor", ot.token);
+    await ownerPushes.next("bind notice");
+    await otherPushes.next("bind notice");
+
+    // Member cannot kick its owner.
+    const denied = await member.callTool({ name: "kick", arguments: { selfSessionId: "cx-1", role: "architect" } });
+    assert.equal(denied.isError, true);
+    assert.match(textOf(denied), /cannot kick cl-1: only the token owner can kick/);
+
+    // Member waits on owner; owner kicks member.
+    const pendingOnOwner = member.callTool({ name: "send", arguments: { message: "q", selfSessionId: "cx-1", role: "architect" } });
+    await ownerPushes.next("q");
+    const kicked = await owner.callTool({ name: "kick", arguments: { selfSessionId: "cl-1", role: "executor" } });
+    assert.equal(kicked.isError, undefined);
+    assert.deepEqual(JSON.parse(textOf(kicked)), {
+      kicked: true,
+      sessionId: "cx-1",
+      provider: "codex",
+      role: "executor",
+    });
+    const waitResult = await pendingOnOwner;
+    assert.equal(waitResult.isError, true);
+    assert.match(textOf(waitResult), /Kicked by owner: cl-1/);
+    assert.deepEqual(queued, [], "kick never pushes or queues a message to the member");
+
+    // Member stays registered with the same token and keeps its binding to other.
+    const state = await stateOf(bridge);
+    assert.equal(state.registrations.find((r: { sessionId: string }) => r.sessionId === "cx-1")?.token, mx.token);
+    const pendingOnOther = member.callTool({ name: "send", arguments: { message: "still here", selfSessionId: "cx-1", role: "reviewer" } });
+    assert.equal((await otherPushes.next("still here")).content, "still here");
+    await other.callTool({ name: "send", arguments: { message: "yes", selfSessionId: "cl-2", role: "executor" } });
+    assert.equal(textOf(await pendingOnOther), "yes");
+
+    // Member can re-bind using the owner's unchanged token.
+    const rebound = await register(member, "cx-1", "executor", ow.token);
+    assert.equal(rebound.notified, true);
+    assert.deepEqual(rebound.bound.map((b) => b.sessionId).sort(), ["cl-1", "cl-2"]);
+    assert.match((await ownerPushes.next("rebind notice")).content, /bound to you with your token/);
+  } finally {
+    await Promise.allSettled([owner.close(), other.close(), member.close()]);
+    await bridge.close();
+  }
+});
+
+test("owner kicks a remote member across relays while preserving shared forwarding connections", async () => {
+  const queued: string[] = [];
+  const relayA = await startBridge();
+  const relayB = await startBridge({ desktop: { ...idleDesktop, async codexQueue(threadId: string) { queued.push(threadId); } } });
+  const owner1 = await connect(relayA, "claude", "owner-1");
+  const owner2 = await connect(relayA, "claude", "owner-2");
+  const member = await connect(relayB, "codex", "member");
+  const pushes1 = channelMessages(owner1);
+  const pushes2 = channelMessages(owner2);
+  try {
+    const o1 = await register(owner1, "cl-1", "architect");
+    const o2 = await register(owner2, "cl-2", "reviewer");
+    await register(member, "cx-1", "executor", o1.token);
+    await register(member, "cx-1", "executor", o2.token);
+    await pushes1.next("bind notice 1");
+    await pushes2.next("bind notice 2");
+
+    // Remote member cannot kick its owner.
+    const denied = await member.callTool({ name: "kick", arguments: { selfSessionId: "cx-1", role: "architect" } });
+    assert.equal(denied.isError, true);
+    assert.match(textOf(denied), /cannot kick cl-1: only the token owner can kick/);
+
+    // Kick from owner1 drops only cl-1 <-> cx-1 and fails the wait on cl-1, keeping cl-2 <-> cx-1 and relayA's cx-1 connection.
+    const pending1 = member.callTool({ name: "send", arguments: { message: "q1", selfSessionId: "cx-1", role: "architect" } });
+    await pushes1.next("q1");
+    const kicked1 = await owner1.callTool({ name: "kick", arguments: { selfSessionId: "cl-1", role: "executor" } });
+    assert.equal(kicked1.isError, undefined);
+    assert.deepEqual(JSON.parse(textOf(kicked1)), {
+      kicked: true,
+      sessionId: "cx-1",
+      provider: "codex",
+      role: "executor",
+      address: `http://127.0.0.1:${relayB.url.port}`,
+    });
+    assert.match(textOf(await pending1), /Kicked by owner: cl-1/);
+    assert.deepEqual(queued, []);
+
+    // owner2 <-> cx-1 still works across the shared remote connection.
+    const pending2 = member.callTool({ name: "send", arguments: { message: "q2", selfSessionId: "cx-1", role: "reviewer" } });
+    assert.equal((await pushes2.next("q2")).content, "q2");
+    await owner2.callTool({ name: "send", arguments: { message: "a2", selfSessionId: "cl-2", role: "executor" } });
+    assert.equal(textOf(await pending2), "a2");
+
+    // Kicking from owner2 now removes the last binding on both relays and drops the forwarding connections.
+    const kicked2 = await owner2.callTool({ name: "kick", arguments: { selfSessionId: "cl-2", role: "executor" } });
+    assert.equal(kicked2.isError, undefined);
+    assert.deepEqual((await stateOf(relayA)).bindings, []);
+    assert.deepEqual((await stateOf(relayB)).bindings, []);
+    assert.ok(!(await stateOf(relayA)).connected.includes("cx-1"));
+    assert.ok(!(await stateOf(relayB)).connected.includes("cl-2"));
+    assert.ok((await stateOf(relayB)).connected.includes("cx-1"));
+
+    // Member can re-bind across relays afterwards.
+    const rebound = await register(member, "cx-1", "executor", o1.token);
+    assert.equal(rebound.notified, true);
+    assert.match((await pushes1.next("rebind notice")).content, /bound to you with your token/);
+  } finally {
+    await Promise.allSettled([owner1.close(), owner2.close(), member.close()]);
+    await Promise.allSettled([relayA.close(), relayB.close()]);
+  }
+});
+
+test("kick across relays keeps local removal and reports an error when the member's relay is unreachable", async () => {
+  const relayA = await startBridge();
+  const relayB = await startBridge();
+  const owner = await connect(relayA, "claude", "owner");
+  const member = await connect(relayB, "codex", "member");
+  try {
+    const ow = await register(owner, "cl-1", "architect");
+    await register(member, "cx-1", "executor", ow.token);
+    await member.close();
+    await relayB.close();
+
+    const result = await owner.callTool({ name: "kick", arguments: { selfSessionId: "cl-1", role: "executor" } });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /Kicked cx-1 here, but could not tell its relay:/);
+    assert.deepEqual((await stateOf(relayA)).bindings, []);
+  } finally {
+    await Promise.allSettled([owner.close()]);
+    await relayA.close();
+  }
+});
+
+test("peer /peer/kick refuses bad token, unbound caller, and a member attempting to kick its owner", async () => {
+  const relayA = await startBridge();
+  const owner = await connect(relayA, "claude", "owner");
+  const member = await connect(relayA, "codex", "member");
+  try {
+    const ow = await register(owner, "cl-1", "architect");
+    await register(member, "cx-1", "executor", ow.token);
+    const post = (body: unknown) =>
+      fetch(new URL("/peer/kick", relayA.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    assert.equal((await post({ token: "nope@x:1", sessionId: "cx-1" })).status, 404);
+    const unbound = await post({ token: ow.token, sessionId: "stranger" });
+    assert.equal(unbound.status, 403);
+    assert.match((await unbound.json()).error, /stranger is not bound to cl-1/);
+    const notOwner = await post({ token: ow.token, sessionId: "cx-1" });
+    assert.equal(notOwner.status, 403);
+    assert.match((await notOwner.json()).error, /cx-1 is not the owner of cl-1/);
+    assert.equal((await stateOf(relayA)).bindings.length, 2);
+  } finally {
+    await Promise.allSettled([owner.close(), member.close()]);
+    await relayA.close();
   }
 });
 

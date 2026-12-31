@@ -8,7 +8,7 @@
 import { execFile } from "node:child_process";
 import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
-import type { Binding, Connection, Delivery, Registration, RelayState, Sender } from "./relay-state.ts";
+import type { Binding, Connection, Delivery, KickOptions, Registration, RelayState, Sender } from "./relay-state.ts";
 
 const run = promisify(execFile);
 
@@ -104,6 +104,12 @@ export interface PeerUnbindRequest {
   sessionId: string;
 }
 
+export interface PeerKickRequest {
+  token: string;
+  /** The owner session that kicked this member. */
+  sessionId: string;
+}
+
 export interface PeeringOptions {
   relay: RelayState;
   /** Where other relays reach this one; what tokens carry. */
@@ -118,10 +124,13 @@ export type BindNotice = { notified: true } | { notified: false; error: string }
 export interface Peering {
   /** Bind a local session to the session a token points at, here or on another relay, and tell the owner. */
   bind(session: Registration, token: string): Promise<BindNotice>;
+  /** Kick a member that bound with `options.selfSessionId`'s token, locally or on its relay. */
+  kick(options: KickOptions): Promise<Binding>;
   /** Remove a local session and tell every peer relay it was bound to. */
   unregister(sessionId: string): Promise<void>;
   handleBind(request: PeerBindRequest, callerHost: string): Promise<PeerResponse>;
   handleDeliver(request: PeerDeliverRequest): Promise<PeerResponse>;
+  handleKick(request: PeerKickRequest): PeerResponse;
   handleUnbind(request: PeerUnbindRequest): PeerResponse;
 }
 
@@ -219,6 +228,19 @@ export function createPeering({ relay, self, ownHosts }: PeeringOptions): Peerin
       return notice;
     },
 
+    async kick(options) {
+      const kicked = relay.kick(options);
+      if (kicked.address !== undefined) {
+        const request: PeerKickRequest = { token: kicked.token, sessionId: options.selfSessionId };
+        try {
+          await postPeer(kicked.address, "/peer/kick", request);
+        } catch (error) {
+          throw new Error(`Kicked ${kicked.sessionId} here, but could not tell its relay: ${describe(error)}`);
+        }
+      }
+      return kicked;
+    },
+
     async unregister(sessionId) {
       const remote = relay.unregister(sessionId);
       const failures: string[] = [];
@@ -256,7 +278,7 @@ export function createPeering({ relay, self, ownHosts }: PeeringOptions): Peerin
       }
       const { session } = request;
       try {
-        relay.bind(target.sessionId, { sessionId: session.sessionId, provider: session.provider, role: session.role, token: session.token, address });
+        relay.bind(target.sessionId, { sessionId: session.sessionId, provider: session.provider, role: session.role, token: session.token, address, member: true });
       } catch (error) {
         return { status: 409, body: { error: describe(error) } };
       }
@@ -281,6 +303,20 @@ export function createPeering({ relay, self, ownHosts }: PeeringOptions): Peerin
         return { status: 409, body: { error: describe(error) } };
       }
       return { status: 200, body: { delivered: true } };
+    },
+
+    handleKick(request) {
+      const target = relay.findByToken(request.token);
+      if (!target) return { status: 404, body: { error: `No session for token ${request.token}` } };
+      const binding = relay.bindingsOf(target.sessionId).find((b) => b.sessionId === request.sessionId);
+      if (!binding) {
+        return { status: 403, body: { error: `${request.sessionId} is not bound to ${target.sessionId}` } };
+      }
+      if (binding.member) {
+        return { status: 403, body: { error: `${request.sessionId} is not the owner of ${target.sessionId}` } };
+      }
+      relay.unbind(target.sessionId, request.sessionId);
+      return { status: 200, body: { kicked: true } };
     },
 
     handleUnbind(request) {

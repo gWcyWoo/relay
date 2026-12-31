@@ -54,7 +54,7 @@ export interface DesktopDriver extends AntigravityDesktop {
   codexQueue(threadId: string, text: string): Promise<void>;
   /** Whether this process may control iTerm2 through Apple Events (macOS Automation permission). */
   canControlIterm(): Promise<boolean>;
-  /** The agy hook events that do not run `relay hook antigravity <event>` in agy's global hooks.json. */
+  /** The agy hook events that do not run this node and Relay by absolute path in global hooks.json. */
   antigravityHooksMissing(): Promise<string[]>;
   /** Whether agy's global mcp_config.json lists a server at Relay's /mcp/antigravity endpoint. */
   antigravityUsesRelay(): Promise<boolean>;
@@ -332,7 +332,7 @@ export const macDesktop: DesktopDriver = {
       }
     }
     return ANTIGRAVITY_HOOK_EVENTS.filter(
-      (event) => !(commands.get(event) ?? []).some((c) => c.includes(`relay hook antigravity ${event}`)),
+      (event) => !(commands.get(event) ?? []).some((c) => isAbsoluteRelayHook(c, event)),
     );
   },
   async antigravityUsesRelay() {
@@ -387,11 +387,24 @@ end run`;
 /** The hook events Relay needs from agy (see antigravity.ts). */
 export const ANTIGRAVITY_HOOK_EVENTS = ["PreToolUse", "PostToolUse", "PreInvocation", "Stop"] as const;
 
-/** hooks.json content that runs `relay hook antigravity <event>` for these events; tool events need a matcher. */
+function shellQuote(arg: string): string {
+  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/** Whether a hook command runs node and Relay's bin/relay.js by absolute path, so it works without a shell profile PATH. */
+function isAbsoluteRelayHook(command: string, event: string): boolean {
+  const absExec = "(?:'\\/(?:[^']|'\\\\'')*'|\\/\\S+)";
+  const absRelay = "(?:'\\/(?:[^']|'\\\\'')*\\/bin\\/relay\\.js'|\\/\\S*\\/bin\\/relay\\.js)";
+  return new RegExp(`^\\s*${absExec}\\s+${absRelay}\\s+hook\\s+antigravity\\s+${event}(?:\\s|$)`).test(command);
+}
+
+/** hooks.json content using absolute paths, because the App does not load the shell profile that puts node on PATH. */
 export function antigravityHooksSnippet(events: readonly string[]): string {
+  const relayBin = fileURLToPath(new URL("../bin/relay.js", import.meta.url));
+  const command = `${shellQuote(process.execPath)} ${shellQuote(relayBin)}`;
   const relay: Record<string, unknown[]> = {};
   for (const event of events) {
-    const handler = { type: "command", command: `relay hook antigravity ${event}`, timeout: 10 };
+    const handler = { type: "command", command: `${command} hook antigravity ${event}`, timeout: 10 };
     relay[event] = event.endsWith("ToolUse") ? [{ matcher: "", hooks: [handler] }] : [handler];
   }
   return JSON.stringify({ relay }, null, 2);

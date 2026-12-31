@@ -29,6 +29,8 @@ export interface Binding {
   token: string;
   /** Base URL of the relay holding the counterpart; absent when it is registered here. */
   address?: string;
+  /** True on the token owner's side when the counterpart bound using the owner's token. */
+  member?: boolean;
 }
 
 export interface Sender {
@@ -95,6 +97,14 @@ export interface SendOptions {
   wait?: boolean;
 }
 
+export interface KickOptions {
+  selfSessionId: string;
+  /** Member provider, e.g. "codex", or bound sessionId. Empty: any provider. */
+  target?: string;
+  /** Member role, e.g. "executor"; roles are unique among a session's bindings, so this alone names a member. Empty matches any role. */
+  role?: string;
+}
+
 export interface RelaySnapshot {
   registrations: Registration[];
   bindings: Array<{
@@ -124,6 +134,10 @@ export interface RelayState {
   connect(sessionId: string, connection: Connection): void;
   /** The transport a session registered on closed; drops the connection only if delivery needs it. */
   disconnect(sessionId: string): void;
+  /** Remove a member bound with `selfSessionId`'s token; returns its binding so a peer relay can be told. */
+  kick(options: KickOptions): Binding;
+  /** Drop the binding between a local member and its owner without deleting either registration. */
+  unbind(sessionId: string, counterpart: string): void;
   /** Remove a local session; returns the remote bindings it had so their relays can be told. */
   unregister(sessionId: string): Binding[];
   /** A counterpart on another relay left: drop it everywhere here and fail sessions waiting on it. */
@@ -139,6 +153,8 @@ export interface RelayState {
 interface Waiting {
   /** When the send was registered; strategies use it to tell whether the session still reads it. */
   since: Date;
+  /** The counterpart this send waits on, so a single-pair unbind only fails matching waits. */
+  counterpart: string;
   resolve(message: string): void;
   reject(error: Error): void;
 }
@@ -168,6 +184,32 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
     w.reject(new Error(reason));
   }
 
+  function failWaitingIf(sessionId: string, counterpart: string, reason: string): void {
+    const w = waiting.get(sessionId);
+    if (!w || w.counterpart !== counterpart) return;
+    failWaiting(sessionId, reason);
+  }
+
+  function hasBindingTo(counterpart: string): boolean {
+    for (const map of bindings.values()) {
+      if (map.has(counterpart)) return true;
+    }
+    return false;
+  }
+
+  /** Drop one (member, owner) pair, failing only waits between them and pruning an unused remote connection. */
+  function unbindPair(member: string, owner: string): void {
+    bindings.get(member)?.delete(owner);
+    bindings.get(owner)?.delete(member);
+    failWaitingIf(member, owner, `Kicked by owner: ${owner}`);
+    failWaitingIf(owner, member, `Counterpart kicked: ${member}`);
+    for (const sessionId of [member, owner]) {
+      if (!registrations.has(sessionId) && !hasBindingTo(sessionId)) {
+        connections.delete(sessionId);
+      }
+    }
+  }
+
   /** Close a session's open wait with a note, if it has one. */
   function endWaiting(sessionId: string, note: string): void {
     const w = waiting.get(sessionId);
@@ -177,12 +219,12 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
   }
 
   /** Open a wait for `sessionId`; it ends with the reply, a note, an error, or the wait limit. */
-  function startWaiting(sessionId: string, limitMs: number): Promise<string> {
+  function startWaiting(sessionId: string, counterpart: string, limitMs: number): Promise<string> {
     // A session that sends again is no longer reading its previous call (Codex has one
     // turn at a time and its client gives up on a call after 300 s), so the new send takes over.
     endWaiting(sessionId, SUPERSEDED_WAIT_NOTE);
     return new Promise<string>((resolve, reject) => {
-      const entry: Waiting = { since: new Date(), resolve, reject };
+      const entry: Waiting = { since: new Date(), counterpart, resolve, reject };
       waiting.set(sessionId, entry);
       const timer = setTimeout(() => {
         if (waiting.get(sessionId) === entry) endWaiting(sessionId, waitLimitNote(limitMs));
@@ -265,13 +307,17 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
         const theirs = [...bindingsMap(counterpart.sessionId).values()].find((b) => b.role === self.role && b.sessionId !== sessionId);
         if (theirs) throw new Error(`Role "${self.role}" is already bound to ${counterpart.sessionId} by session ${theirs.sessionId}; register with another role`);
       }
-      bindingsMap(sessionId).set(counterpart.sessionId, { ...counterpart });
+      const existing = bindingsMap(sessionId).get(counterpart.sessionId);
+      const { member: incomingMember, ...rest } = counterpart;
+      const member = incomingMember === true || existing?.member === true;
+      bindingsMap(sessionId).set(counterpart.sessionId, { ...rest, ...(member ? { member: true } : {}) });
       if (counterpart.address === undefined && registrations.has(counterpart.sessionId)) {
         bindingsMap(counterpart.sessionId).set(sessionId, {
           sessionId,
           provider: self.provider,
           role: self.role,
           token: self.token,
+          member: true,
         });
       }
     },
@@ -286,6 +332,22 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
 
     disconnect(sessionId) {
       if (connections.get(sessionId)?.requiresTransport) connections.delete(sessionId);
+    },
+
+    kick({ selfSessionId, target = "", role = "" }) {
+      const self = requireRegistration(selfSessionId);
+      if (!target && !role) throw new Error("target or role is required: the counterpart's role, provider or sessionId");
+      const other = resolveTarget(self, target, role);
+      const binding = bindingsMap(selfSessionId).get(other)!;
+      if (!binding.member) {
+        throw new Error(`Session ${selfSessionId} cannot kick ${other}: only the token owner can kick a member bound with its token`);
+      }
+      unbindPair(other, selfSessionId);
+      return { ...binding };
+    },
+
+    unbind(sessionId, counterpart) {
+      unbindPair(sessionId, counterpart);
     },
 
     unregister(sessionId) {
@@ -339,7 +401,7 @@ export function createRelayState({ mintToken, waitLimitMs = DEFAULT_WAIT_LIMIT_M
 
       // Register our own wait before delivering, so a counterpart that answers
       // immediately finds us waiting instead of trying to push.
-      const reply: Promise<string> = own.waitsForReply && wait ? startWaiting(selfSessionId, Math.min(own.waitLimitMs ?? waitLimitMs, waitLimitMs)) : Promise.resolve("");
+      const reply: Promise<string> = own.waitsForReply && wait ? startWaiting(selfSessionId, other, Math.min(own.waitLimitMs ?? waitLimitMs, waitLimitMs)) : Promise.resolve("");
 
       try {
         await deliverTo(other, message, { sessionId: selfSessionId, provider: self.provider, role: self.role }, { urgent });

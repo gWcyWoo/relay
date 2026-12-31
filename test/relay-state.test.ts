@@ -64,7 +64,7 @@ describe("relay state: bindings", () => {
     relay.bind("cx", { sessionId: "cl", provider: "claude", role: "review", token: "t1@127.0.0.1:8765" });
     assert.deepEqual(relay.bindingsOf("cx").map((b) => b.sessionId), ["cl"]);
     assert.deepEqual(relay.bindingsOf("cl"), [
-      { sessionId: "cx", provider: "codex", role: "", token: "t2@127.0.0.1:8765" },
+      { sessionId: "cx", provider: "codex", role: "", token: "t2@127.0.0.1:8765", member: true },
     ]);
   });
 
@@ -368,5 +368,119 @@ describe("relay state: counterpart that stopped reading its send", () => {
     ended = true;
     await relay.deliver("cx", "now", { sessionId: "cl", provider: "claude", role: "review" }, { urgent: true });
     assert.deepEqual(deliver.mock.calls[0].arguments.slice(0, 3), ["now", { sessionId: "cl", provider: "claude", role: "review" }, { urgent: true }]);
+  });
+});
+
+describe("relay state: kick", () => {
+  let relay: RelayState;
+  beforeEach(() => {
+    relay = newRelay();
+    relay.register({ sessionId: "owner", provider: "claude", role: "architect" });
+    relay.register({ sessionId: "other", provider: "claude", role: "reviewer" });
+    relay.register({ sessionId: "member", provider: "codex", role: "executor" });
+    relay.connect("owner", pushConnection().connection);
+    relay.connect("other", pushConnection().connection);
+    relay.connect("member", waitOnly);
+    relay.bind("member", { sessionId: "owner", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
+    relay.bind("member", { sessionId: "other", provider: "claude", role: "reviewer", token: "t2@127.0.0.1:8765" });
+  });
+
+  it("owner kicks member: drops only that pair, fails only matching wait, pushes nothing, and keeps registration and other bindings", async () => {
+    const memberPush = pushConnection("codex");
+    relay.connect("member", { ...memberPush.connection, waitsForReply: true });
+    const pendingOnOwner = relay.send({ message: "q", selfSessionId: "member", role: "architect" });
+
+    const kicked = relay.kick({ selfSessionId: "owner", role: "executor" });
+    assert.equal(kicked.sessionId, "member");
+    assert.equal(kicked.provider, "codex");
+    assert.equal(kicked.role, "executor");
+    assert.equal(kicked.token, "t3@127.0.0.1:8765");
+
+    await assert.rejects(pendingOnOwner, /Kicked by owner: owner/);
+    assert.equal(memberPush.deliver.mock.calls.length, 0);
+    assert.deepEqual(relay.bindingsOf("owner"), []);
+    assert.deepEqual(relay.bindingsOf("member").map((b) => b.sessionId), ["other"]);
+    assert.equal(relay.findByToken("t3@127.0.0.1:8765")?.sessionId, "member");
+    assert.ok(relay.snapshot().connected.includes("member"));
+
+    // Neither side can message the other over the dropped binding.
+    await assert.rejects(relay.send({ message: "hi", selfSessionId: "owner", role: "executor" }), /No bound session with role "executor"/);
+    await assert.rejects(relay.send({ message: "hi", selfSessionId: "member", role: "architect" }), /No bound session with role "architect"/);
+
+    // Another session can now take the freed role under owner, and the kicked member can also re-bind later.
+    relay.register({ sessionId: "member2", provider: "codex", role: "executor" });
+    relay.bind("member2", { sessionId: "owner", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
+    assert.equal(relay.bindingsOf("owner")[0].sessionId, "member2");
+    relay.kick({ selfSessionId: "owner", target: "member2" });
+    relay.bind("member", { sessionId: "owner", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
+    assert.equal(relay.bindingsOf("owner")[0].member, true);
+    assert.equal(relay.bindingsOf("member").find((b) => b.sessionId === "owner")?.member, undefined);
+  });
+
+  it("kicking by one owner does not fail a member's wait on another owner", async () => {
+    const pendingOnOther = relay.send({ message: "review", selfSessionId: "member", role: "reviewer" });
+    relay.kick({ selfSessionId: "owner", role: "executor" });
+    await relay.send({ message: "lgtm", selfSessionId: "other", role: "executor" });
+    assert.equal(await pendingOnOther, "lgtm");
+  });
+
+  it("only the token owner can kick; idempotent re-bind preserves direction and mutual bind allows both sides", async () => {
+    // Re-binding idempotently does not grant the member kick rights.
+    relay.bind("member", { sessionId: "owner", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
+    const pending = relay.send({ message: "q", selfSessionId: "member", role: "architect" });
+    assert.throws(
+      () => relay.kick({ selfSessionId: "member", role: "architect" }),
+      /cannot kick owner: only the token owner can kick/,
+    );
+    assert.deepEqual(relay.bindingsOf("owner").map((b) => b.sessionId), ["member"]);
+    await relay.send({ message: "still bound", selfSessionId: "owner", role: "executor" });
+    assert.equal(await pending, "still bound");
+
+    // If owner also explicitly binds using member's token, both entries have member: true.
+    relay.bind("owner", { sessionId: "member", provider: "codex", role: "executor", token: "t3@127.0.0.1:8765" });
+    assert.equal(relay.bindingsOf("owner").find((b) => b.sessionId === "member")?.member, true);
+    assert.equal(relay.bindingsOf("member").find((b) => b.sessionId === "owner")?.member, true);
+  });
+
+  it("fails the owner's own wait if the owner kicks the member it is waiting on", async () => {
+    relay.connect("owner", { ...pushConnection("claude").connection, waitsForReply: true });
+    relay.connect("member", { ...pushConnection("codex").connection, waitsForReply: true });
+    const ownerWait = relay.send({ message: "done?", selfSessionId: "owner", role: "executor" });
+    relay.kick({ selfSessionId: "owner", role: "executor" });
+    await assert.rejects(ownerWait, /Counterpart kicked: member/);
+  });
+
+  it("validates caller, target/role presence, existence and ambiguity", () => {
+    assert.throws(() => relay.kick({ selfSessionId: "ghost", role: "executor" }), /Session is not registered: ghost/);
+    assert.throws(() => relay.kick({ selfSessionId: "owner" }), /target or role is required/);
+    assert.throws(() => relay.kick({ selfSessionId: "owner", role: "nobody" }), /No bound session with role "nobody"/);
+
+    relay.register({ sessionId: "member2", provider: "codex", role: "tester" });
+    relay.bind("member2", { sessionId: "owner", provider: "claude", role: "architect", token: "t1@127.0.0.1:8765" });
+    assert.throws(
+      () => relay.kick({ selfSessionId: "owner", target: "codex" }),
+      /Several bound codex sessions: member, member2; pass one sessionId as target/,
+    );
+  });
+
+  it("unbind drops only one pair and keeps a shared remote connection until no binding remains", () => {
+    const remoteOwner = {
+      sessionId: "ro",
+      provider: "claude",
+      role: "lead",
+      token: "ro@192.168.1.9:8765",
+      address: "http://192.168.1.9:8765",
+    };
+    relay.register({ sessionId: "m2", provider: "codex", role: "worker2" });
+    relay.bind("member", remoteOwner);
+    relay.bind("m2", remoteOwner);
+    relay.connect("ro", pushConnection().connection);
+
+    relay.unbind("member", "ro");
+    assert.ok(relay.snapshot().connected.includes("ro"), "connection stays while m2 still binds to ro");
+    assert.deepEqual(relay.bindingsOf("m2").map((b) => b.sessionId), ["ro"]);
+
+    relay.unbind("m2", "ro");
+    assert.ok(!relay.snapshot().connected.includes("ro"), "connection drops once no local session binds to ro");
   });
 });

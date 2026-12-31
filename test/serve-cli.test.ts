@@ -44,7 +44,7 @@ test("the serve CLI starts a usable HTTP MCP proxy", async () => {
       new StreamableHTTPClientTransport(new URL("/mcp/codex", started.url)),
     );
 
-    const expected = ["register", "send", "unregister"];
+    const expected = ["kick", "register", "send", "unregister"];
     const claudeTools = await claude.listTools();
     assert.deepEqual(claudeTools.tools.map((t) => t.name).sort(), expected);
 

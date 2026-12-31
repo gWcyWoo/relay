@@ -488,9 +488,14 @@ test("relay doctor checks the App sidecar, agy's iTerm2 and the hooks; each fix 
   assert.deepEqual(broken.map((c) => c.ok), [false, false, false, false]);
   const hooks = broken[3].fix;
   assert.ok(hooks.includes(antigravityHooksPath()), hooks);
-  assert.ok(hooks.includes('"command": "relay hook antigravity PreInvocation"'), hooks);
-  assert.ok(hooks.includes('"command": "relay hook antigravity Stop"'), hooks);
-  assert.ok(!hooks.includes("relay hook antigravity PreToolUse"), hooks);
+  // The App does not load the shell profile, so hooks run this node and this Relay by absolute path.
+  const hookSnippet = JSON.parse(antigravityHooksSnippet(["PreInvocation", "Stop"]));
+  const expectedPrefix = `${process.execPath} ${path.resolve("bin/relay.js")}`;
+  assert.equal(hookSnippet.relay.PreInvocation[0].command, `${expectedPrefix} hook antigravity PreInvocation`);
+  assert.equal(hookSnippet.relay.Stop[0].command, `${expectedPrefix} hook antigravity Stop`);
+  assert.ok(hooks.includes(hookSnippet.relay.PreInvocation[0].command), hooks);
+  assert.ok(hooks.includes(hookSnippet.relay.Stop[0].command), hooks);
+  assert.ok(!hooks.includes("hook antigravity PreToolUse"), hooks);
   // The App does not load the shell profile, so the sidecar runs this node and this Relay by absolute path.
   const sidecar = broken[0].fix;
   assert.ok(sidecar.includes(antigravitySidecarPath()), sidecar);
@@ -536,9 +541,63 @@ test("the hooks check reads agy's hooks.json: the doctor's snippet satisfies it,
     const off = JSON.parse(antigravityHooksSnippet(["PreInvocation"])).relay;
     writeFileSync(antigravityHooksPath(), JSON.stringify({ relay, other: { enabled: false, ...off } }));
     assert.deepEqual(await macDesktop.antigravityHooksMissing(), ["PreInvocation"]);
+
+    // Commands that rely on PATH (bare `relay`, bare `node`, or `relay` shebang) fail in the App's minimal PATH.
+    writeFileSync(
+      antigravityHooksPath(),
+      JSON.stringify({
+        relay: {
+          PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: "relay hook antigravity PreToolUse", timeout: 10 }] }],
+          PostToolUse: [{ matcher: "", hooks: [{ type: "command", command: `node ${path.resolve("bin/relay.js")} hook antigravity PostToolUse`, timeout: 10 }] }],
+          PreInvocation: [{ type: "command", command: "/Users/someone/.nvm/versions/node/v24.12.0/bin/relay hook antigravity PreInvocation", timeout: 10 }],
+          Stop: [{ type: "command", command: "'/opt/My Node/bin/node' '/opt/My Relay/bin/relay.js' hook antigravity Stop", timeout: 10 }],
+        },
+      }),
+    );
+    assert.deepEqual(await macDesktop.antigravityHooksMissing(), ["PreToolUse", "PostToolUse", "PreInvocation"]);
   } finally {
     rmSync(process.env.HOME, { recursive: true, force: true });
     process.env.HOME = savedHome;
+  }
+});
+
+test("the hooks snippet command runs under the App's minimal PATH without nvm and links the conversation", async () => {
+  const { writes, desktop } = recordingDesktop();
+  const bridge = await startBridge({ desktop });
+  const owner = await connect(bridge, "claude");
+  const app = await connect(bridge, "antigravity");
+  try {
+    const ow = await register(owner, "cl-1", "architect");
+    const command = JSON.parse(antigravityHooksSnippet(["PreToolUse"])).relay.PreToolUse[0].hooks[0].command as string;
+    const payload = JSON.stringify(
+      mcpCall("register", { sessionId: "agy-minpath", role: "executor", token: ow.token }),
+    );
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn("/bin/sh", ["-c", `${command} --url ${bridge.url.toString()}`], {
+        env: { HOME: process.env.HOME ?? "", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end(payload);
+    });
+    assert.deepEqual(
+      { code: result.code, answer: answerOf(result.stdout), stderr: result.stderr },
+      { code: 0, answer: { decision: "allow" }, stderr: "" },
+    );
+    await register(app, "agy-minpath", "executor", ow.token);
+    const sent = await owner.callTool({
+      name: "send",
+      arguments: { message: "hello minimal PATH", selfSessionId: "cl-1", role: "executor" },
+    });
+    assert.equal(sent.isError, undefined, textOf(sent));
+    assert.equal(writes.length, 0);
+  } finally {
+    await Promise.allSettled([owner.close(), app.close()]);
+    await bridge.close();
   }
 });
 

@@ -8,7 +8,7 @@
 
 Relay 是一个运行在 macOS 上的轻量级 MCP 消息中继，让多个 AI 编码会话（**Claude Code**、**Codex 桌面端**、**Antigravity CLI `agy` 与桌面应用**）在本机或同一局域网内直接对话。
 
-所有客户端共用相同的三个 MCP 工具，不需要手写胶水脚本，也不需要中间人手动传话。
+所有客户端共用相同的四个 MCP 工具，不需要手写胶水脚本，也不需要中间人手动传话。
 
 ### 解决什么问题
 
@@ -81,13 +81,16 @@ Claude   send("停：改错文件了", "cl-1", role="executor", urgent=true)
 
 ### 核心工具与投递方式
 
-**三个统一 MCP 工具：**
+**四个统一 MCP 工具：**
 
 ```text
 register(sessionId, role, token?)   → { token, bound: [...], notified? }
 send(message, selfSessionId, role?, target?, urgent?, wait?)
+kick(selfSessionId, role?, target?) → { kicked: true, sessionId, provider, role, address? }
 unregister(sessionId)
 ```
+
+仅 token 持有者（主会话）可以 `kick` 用自己 token 绑进来的成员：只解除这一对双方绑定并让双方之间等待中的 `send` 立即失败，保留成员自身的注册、token 和其他绑定，不额外推送通知（成员之后仍可持原 token 重新绑定）。
 
 **各客户端投递机制：**
 

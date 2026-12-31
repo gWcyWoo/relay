@@ -182,6 +182,10 @@ export async function startBridgeHttpServer(
     const { status, body } = await peering.handleDeliver(request.body);
     response.status(status).json(body);
   });
+  app.post("/peer/kick", (request, response) => {
+    const { status, body } = peering.handleKick(request.body);
+    response.status(status).json(body);
+  });
   app.post("/peer/unbind", (request, response) => {
     const { status, body } = peering.handleUnbind(request.body);
     response.status(status).json(body);

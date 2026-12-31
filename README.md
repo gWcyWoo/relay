@@ -8,7 +8,7 @@
 
 Relay is a lightweight, in-memory MCP message relay for macOS that lets multiple AI coding sessions (**Claude Code**, **Codex desktop**, **Antigravity CLI `agy` and desktop app**) talk directly to one another on one Mac or across a LAN.
 
-Every client uses the exact same three MCP tools—no custom glue scripts, no manual copy-pasting.
+Every client uses the exact same four MCP tools—no custom glue scripts, no manual copy-pasting.
 
 ### What Problem It Solves
 
@@ -79,13 +79,16 @@ Claude   send("Stop: wrong file", "cl-1", role="executor", urgent=true)
 
 ### Tools & Delivery Overview
 
-**Three identical MCP tools:**
+**Four identical MCP tools:**
 
 ```text
 register(sessionId, role, token?)   → { token, bound: [...], notified? }
 send(message, selfSessionId, role?, target?, urgent?, wait?)
+kick(selfSessionId, role?, target?) → { kicked: true, sessionId, provider, role, address? }
 unregister(sessionId)
 ```
+
+Only the token owner can `kick` a member that bound with its token: it drops that binding pair on both sides and fails any `send` waiting between them, while keeping the member registered with its own token and other bindings (no notification is pushed; the member may re-bind later with the same token).
 
 **Delivery by provider:**
 
